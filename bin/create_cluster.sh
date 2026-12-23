@@ -29,8 +29,13 @@ conf_folder=$folder/../conf
 logs_folder=$folder/../logs
 queues_conf=$conf_folder/queues.conf
 
-cp -r "$autoscaling_folder/tf_init" "$autoscaling_folder/clusters/$2" || exit 1
+# Never copy into an existing (possibly recovering) Terraform workspace.
+mkdir "$autoscaling_folder/clusters/$2" || exit 1
 cd "$autoscaling_folder/clusters/$2" || exit 1
+exec 8>.autoscale-operation.lock || exit 1
+flock -n 8 || exit 1
+cp -R "$autoscaling_folder/tf_init/." . || exit 1
+touch .before-first-apply .before-configure || exit 1
 
 # --- queues.conf から各種設定値を取得 ---
 shape=`yq eval ".queues.[] | select(.name == \"$4\") | .instance_types.[] | select(.name == \"$3\") | .shape " $queues_conf`
@@ -148,8 +153,11 @@ do
     verdict=$(python3 "$autoscaling_folder/crontab/autoscale_slurm_disable-resize.sh" --check-ad-retry "$2" "$1") || break
     [[ "$verdict" == SLURM_CHECK_PASSED ]] || break
   fi
-  echo $1 $3 $4 > currently_building
-  echo $3 $4 > cluster_options
+  echo "$2_${date}" > cluster_id || exit 1
+  echo "$3 $4" > cluster_options || exit 1
+  if [[ "$debug" == 0 && "${OCI_HPC_AUTOMATIC_CREATE:-}" == 1 ]]; then
+    cp cluster_id .autoscale-build || exit 1
+  fi
 
   # variables.tf へ置換（##TAGS## は esc_tags を使用）
   sed "s~##NODES##~$1~g;s~##NAME##~$2~g;s~##SHAPE##~$shape~g;s~##CN##~$cluster_network~g;s~##QUEUE##~${4}~g;s~##COMP##~${targetCompartment}~g;s~##AD##~${ADName}~g;s~##BOOT##~${boot_volume_size}~g;s~##USE_LOCAL_BLOCK_VOLUME##~${use_local_block_volume}~g;s~##LOCAL_BLOCK_VOLUME_SIZE##~${local_block_volume_size}~g;s~##LOCAL_BLOCK_VOLUME_PERFORMANCE##~${esc_local_block_volume_performance}~g;s~##LOCAL_BLOCK_VOLUME_MOUNT_POINT##~${esc_local_block_volume_mount_point}~g;s~##USEMP##~${use_marketplace_image}~g;s~##IMAGE##~${image}~g;s~##OCPU##~${instance_pool_ocpus}~g;s~##MEM##~${instance_pool_memory}~g;s~##CUSTOM_MEM##~${instance_pool_custom_memory}~g;s~##MP_LIST##~${marketplace_listing}~g;s~##HT##~${hyperthreading}~g;s~##INST_TYPE##~$3~g;s~##TAGS##~${esc_tags}~g;s~##REGION##~${region}~g;s~##PRIVATE_SUBNET_ID##~${private_subnet_id}~g;s~##PRIVATE_SUBNET##~${private_subnet}~g;s~##CC##~$compute_cluster~g" $conf_folder/variables.tf > variables.tf
@@ -157,7 +165,7 @@ do
   echo "Started to build $2"
   start=`date -u +%s`
   start_timestamp=`date -u +'%F %T'`
-  echo $2_${date} > cluster_id
+  echo "$1 $3 $4" > .building.tmp && mv .building.tmp currently_building || exit 1
   if [ -f $monitoring_folder/activated ]
   then
     source $monitoring_folder/env
@@ -176,6 +184,7 @@ do
   echo `date -u '+%Y%m%d%H%M'` >> $logs_folder/create_$2_${date}.log 2>&1
   if terraform init >> $logs_folder/create_$2_${date}.log 2>&1
   then
+    rm -f .before-first-apply || exit 1
     terraform apply -auto-approve -parallelism 1 >> $logs_folder/create_$2_${date}.log 2>&1
     status=$?
   else
@@ -257,8 +266,13 @@ then
     echo "Failed to queue autoscaling failure notification" >> "$logs_folder/create_$2_${date}.log"
   if [ $debug -eq 0 ]
   then
-    OCI_HPC_FAILED_BUILD_COUNT="$1" $folder/delete_cluster.sh $2 FORCE
-    rm -f currently_building
+    if OCI_HPC_FAILED_BUILD_COUNT="$1" $folder/delete_cluster.sh $2 FORCE; then
+      rm -f currently_building
+    elif [[ ! -f .autoscale-build || -f .autoscale-delete.json ]]; then
+      rm -f currently_building
+    else
+      echo "Leaving interrupted build for scheduler review: $2" >&2
+    fi
   else
     rm -f currently_building
     echo "The cluster $2 will not be deleted as we are in debug mode"

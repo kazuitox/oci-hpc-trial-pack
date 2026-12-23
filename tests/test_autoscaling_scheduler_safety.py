@@ -117,7 +117,7 @@ class SchedulerSafety(unittest.TestCase):
         self.m.subprocess = mock.Mock()
         main = compile(MAIN, str(SCRIPT), 'exec')
         with mock.patch.dict(sys.modules, autoscaling_guard=guard), \
-             mock.patch.object(sys, 'path', list(sys.path)), \
+             mock.patch.object(sys, 'path', [str(ROOT / 'bin')] + sys.path), \
              mock.patch.object(sys, 'argv', [str(self.root / 'crontab' / 'scheduler')]), \
              contextlib.redirect_stdout(io.StringIO()):
             with open(self.m.lockfile, 'w') as owner:

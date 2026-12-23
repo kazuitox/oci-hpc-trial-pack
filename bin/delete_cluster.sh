@@ -31,6 +31,11 @@ is_autoscaling_compute_deployment()
 }
 
 cd "$autoscaling_folder/clusters/$1" || exit 1
+# The failed-create caller already holds this same open file description.
+if [[ -z "${OCI_HPC_FAILED_BUILD_COUNT:-}" || ! /proc/$$/fd/8 -ef .autoscale-operation.lock ]]; then
+  exec 8>.autoscale-operation.lock || exit 1
+fi
+flock -n 8 || exit 1
 cluster_id=`cat cluster_id`
 echo $date >> $logs_folder/delete_${cluster_id}.log 2>&1
 exec 9>".oci-hpc-resize.lock"
@@ -39,13 +44,26 @@ then
     echo "The cluster is currently being resized; retry deletion after it finishes"
     exit 1
 fi
-if [ -f "currently_destroying" ] && [[ $2 != FORCE ]]
+if [ -f "currently_destroying" ] && [[ $2 != FORCE && $2 != RETRY ]]
 then 
     echo "The cluster is already being destroyed"
     flock -u 9
     exec 9>&-
     exit 1
 else
+  gate="$autoscaling_folder/crontab/autoscale_slurm_disable-resize.sh"
+  action=""
+  case "$2" in
+    AUTO) action=--begin-delete ;;
+    RETRY) action=--resume-delete ;;
+    ABANDONED) action=--recover-build ;;
+  esac
+  if [[ -n "$action" ]]; then
+    if ! verdict=$(python3 "$gate" "$action" "$1" "$3") || [[ "$verdict" != SLURM_CHECK_PASSED ]]; then
+      echo "Automatic deletion deferred for $1 ($action)" >&2
+      exit 1
+    fi
+  fi
   # Before inventory exists Terraform cannot have started configure_as.sh.
   # A manual FORCE retains its existing semantics.
   if [[ -n "${OCI_HPC_FAILED_BUILD_COUNT:-}" && -e inventory ]] &&
@@ -56,9 +74,18 @@ else
       exit 1
     fi
   fi
-  echo "$1" >> currently_destroying || exit 1
+  if [[ -n "${OCI_HPC_FAILED_BUILD_COUNT:-}" && -s terraform.tfstate && -f .autoscale-build ]]; then
+    if ! verdict=$(python3 "$gate" --record-failed-build "$1" "$OCI_HPC_FAILED_BUILD_COUNT") || [[ "$verdict" != SLURM_CHECK_PASSED ]]; then
+      echo "Failed to record automatic cleanup for $1" >&2
+      exit 1
+    fi
+  fi
+  echo "$1" > currently_destroying || exit 1
   flock -u 9
   exec 9>&-
+  if [[ "$2" == ABANDONED || "$2" == RETRY ]]; then
+    rm -f currently_building
+  fi
   if [ -f $monitoring_folder/activated ]
   then
     source $monitoring_folder/env
@@ -94,7 +121,7 @@ else
   if [ $status_compute_cleanup -ne 0 ] && is_autoscaling_compute_deployment "$1"
   then
     echo "Compute name and DNS cleanup failed; Terraform destroy was not started" >> $logs_folder/delete_${cluster_id}.log 2>&1
-    rm -f currently_destroying
+    [[ -f .autoscale-delete.json ]] || rm -f currently_destroying
     if [ -f $monitoring_folder/activated ]
     then
       mysql -u $ENV_MYSQL_USER -p$ENV_MYSQL_PASS -e "use $ENV_MYSQL_DATABASE_NAME; UPDATE cluster_log.clusters SET started_deletion=NULL,state='running' WHERE id='$cluster_id'" >> $logs_folder/delete_${cluster_id}.log 2>&1
@@ -180,7 +207,7 @@ else
     exit 0
   else
     echo "Could not fully delete cluster $1 (Terraform status: $status_terraform_deletion, compute cleanup status: $status_compute_cleanup, Time: $runtime seconds)"
-    rm currently_destroying
+    [[ -f .autoscale-delete.json ]] || rm -f currently_destroying
     if [ -f $monitoring_folder/activated ]
     then
       mysql -u $ENV_MYSQL_USER -p$ENV_MYSQL_PASS -e "use $ENV_MYSQL_DATABASE_NAME; INSERT INTO cluster_log.errors_timeserie (cluster_id,state,error_log,error_type,created_on_m) VALUES ('$cluster_id','deletion','$logs_folder/delete_${cluster_id}.log','`tail $logs_folder/delete_${cluster_id}.log | grep Error`','$end_timestamp');" >> $logs_folder/delete_${cluster_id}.log 2>&1

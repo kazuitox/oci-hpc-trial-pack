@@ -426,6 +426,8 @@ class AutoscalingGuardTests(unittest.TestCase):
                 mock.patch.object(module, 'getstatus_slurm', return_value=(
                     [[1, 'hpc-default', 'compute', 1, 'opc']], [['idle-cluster']],
                     {}, [], [], {}, {}, {})), \
+                mock.patch.object(module, 'recoverWorkspaces', create=True), \
+                mock.patch.object(module, 'stillPending', return_value=True, create=True), \
                 mock.patch.object(module, 'getJobConfig', return_value={'instance_keyword': 'hpc'}), \
                 mock.patch.object(module, 'getQueueLimits', return_value={
                     'max_cluster_count': 10, 'max_cluster_size': 10, 'max_number_nodes': 10}), \

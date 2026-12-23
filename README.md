@@ -201,7 +201,11 @@ Autoscaling の計算ノードには、通常版・軽量版とも controller �
 
 通常の自動削除では、キュー設定で `permanent: false` が明示され、クラスター名、ノードの Feature、作成時の `cluster_options` が一致することを確認します。作成に失敗した場合も、Slurm 登録済みのノードでは DRAIN の前後にジョブを確認します。`Automatic cleanup deferred` が出た場合はリソースが残る可能性があります。ジョブ、inventory、Slurm topology、OCI の残存リソースを照合してください。手動の `delete_cluster.sh ... FORCE` はこの自動保護の対象外です。
 
-通常版とリサイズ版の cron は `/opt/oci-hpc/autoscaling/clusters/.scheduler.lock` を共有します。ファイルが残るのは正常です。プロセス終了時に OS がロックを解放するため、ファイルを削除しないでください。旧版から更新する場合は旧 cron と進行中の作成・削除が終了したことを確認し、両 cron、`create_cluster.sh`、`delete_cluster.sh`、`initial_configure_state.py` を一緒に反映してください。
+通常版とリサイズ版の cron は `/opt/oci-hpc/autoscaling/clusters/.scheduler.lock` を共有します。ファイルが残るのは正常です。プロセス終了時に OS がロックを解放するため、ファイルを削除しないでください。旧版から更新する場合は旧 cron と進行中の作成・削除が終了したことを確認し、両 cron、`create_cluster.sh`、`configure_as.sh`、`delete_cluster.sh`、`initial_configure_state.py`、`autoscaling_recovery.py` を一緒に反映してください。
+
+毎分実行するリサイズ無効版は、クラスター数、単一クラスターのサイズ、作成中を含む合計ノード数を確認します。起動直前に Slurm へ再照会し、ジョブ ID（配列要素を含む）、ユーザー、キュー、ノード数、制約、インスタンスタイプが一致し、引き続き作成対象の場合だけ Guard を起動します。上限超過、ジョブの変更、再照会の失敗、プロセス起動失敗は後続の要求の枠を消費しません。再照会後のキャンセルに対する実行中の Terraform の強制停止は行いません。
+
+作成・削除の中断は次回の cron で検査します。処理を実行中のワークスペースは対象外です。Slurm から対象が消えた場合にも、削除開始時の記録と Terraform の管理対象を確認して再試行します。削除を保留した場合の確認項目と再試行の上限は [Autoscaling の中断と復旧](docs/autoscaling-recovery.md) を参照してください。
 
 Autoscaling の設定ファイルはコントローラ上の次のパスに配置されます。
 
