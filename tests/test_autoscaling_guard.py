@@ -435,7 +435,9 @@ class AutoscalingGuardTests(unittest.TestCase):
                                   create=True) as delete, \
                 contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             exec(compile('\nautoscaling = getAutoscaling()\n' + main, str(path), 'exec'), module.__dict__)
-        self.assertFalse(Path(module.lockfile).exists())
+        # A stable inode is necessary for flock; check release, not unlink.
+        with open(module.lockfile, 'r+') as stream:
+            guard.fcntl.flock(stream, guard.fcntl.LOCK_EX | guard.fcntl.LOCK_NB)
         self.assertNotIn('Traceback', output.getvalue())
         return output.getvalue(), launch, delete
 

@@ -143,7 +143,12 @@ status=1
 for ADName in $ADNames
 do
 
-  echo $1 $3 $4 >> currently_building
+  # Only retry another AD while all candidate nodes are still FUTURE.
+  if [ -e inventory ] && ! grep -Eq '^[[:space:]]*slurm[[:space:]]*=[[:space:]]*false[[:space:]]*$' inventory; then
+    verdict=$(python3 "$autoscaling_folder/crontab/autoscale_slurm_disable-resize.sh" --check-ad-retry "$2" "$1") || break
+    [[ "$verdict" == SLURM_CHECK_PASSED ]] || break
+  fi
+  echo $1 $3 $4 > currently_building
   echo $3 $4 > cluster_options
 
   # variables.tf へ置換（##TAGS## は esc_tags を使用）
@@ -231,7 +236,6 @@ do
       mysql -u $ENV_MYSQL_USER -p$ENV_MYSQL_PASS -e "use $ENV_MYSQL_DATABASE_NAME; INSERT INTO cluster_log.errors_timeserie (cluster_id,state,error_log,error_type,nodes,created_on_m,class_name) VALUES ('$2_${date}','creation','$logs_folder/create_$2_${date}.log','$ERROR_MSG $inst_pool_work_request_error_messages $cn_work_request_error_messages','$1','$end_timestamp','$4');" >> $logs_folder/create_$2_${date}.log 2>&1
       mysql -u $ENV_MYSQL_USER -p$ENV_MYSQL_PASS -e "use $ENV_MYSQL_DATABASE_NAME; UPDATE cluster_log.clusters SET state='deleting',creation_error='`tail $logs_folder/create_$2_${date}.log | grep Error`' WHERE id='$2_${date}';" >> $logs_folder/create_$2_${date}.log 2>&1
     fi
-    rm currently_building
   fi
 done
 
@@ -253,8 +257,10 @@ then
     echo "Failed to queue autoscaling failure notification" >> "$logs_folder/create_$2_${date}.log"
   if [ $debug -eq 0 ]
   then
-    $folder/delete_cluster.sh $2 FORCE
+    OCI_HPC_FAILED_BUILD_COUNT="$1" $folder/delete_cluster.sh $2 FORCE
+    rm -f currently_building
   else
+    rm -f currently_building
     echo "The cluster $2 will not be deleted as we are in debug mode"
   fi
 fi

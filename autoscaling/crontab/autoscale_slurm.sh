@@ -1,4 +1,5 @@
 #!/bin/python3
+import fcntl
 import subprocess
 import datetime
 import time
@@ -9,7 +10,7 @@ import copy
 import yaml
 import re
 
-lockfile = "/tmp/autoscaling_lock"
+lockfile = '/opt/oci-hpc/autoscaling/clusters/.scheduler.lock'
 queues_conf_file = "/opt/oci-hpc/conf/queues.conf"
 
 # seconds for a cluster to stay alive
@@ -371,10 +372,15 @@ autoscaling = getAutoscaling()
 
 if autoscaling == "true":
 
-    if os.path.isfile(lockfile):
-        print( "Lockfile "+lockfile + " is present, exiting" )
-        exit()
-    open(lockfile,'w').close()
+    # Keep the inode stable across releases. Closing the descriptor releases
+    # the lock even on process death. The optional resize cron shares it.
+    scheduler_lock = open(lockfile, 'a+')
+    try:
+        fcntl.flock(scheduler_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        scheduler_lock.close()
+        print("Autoscaling is already running")
+        sys.exit(0)
     try:
         path = os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[0])))
         clusters_path = os.path.join(path,'clusters')
@@ -476,7 +482,8 @@ if autoscaling == "true":
 
     except Exception:
         traceback.print_exc()
-    os.remove(lockfile)
+    finally:
+        scheduler_lock.close()
 else:
     print("Autoscaling is false")
     exit()

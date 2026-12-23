@@ -30,7 +30,7 @@ is_autoscaling_compute_deployment()
     && grep -Eq '^[[:space:]]*cluster_network[[:space:]]*=[[:space:]]*(true|false)[[:space:]]*$' "$inventory_file"
 }
 
-cd $autoscaling_folder/clusters/$1
+cd "$autoscaling_folder/clusters/$1" || exit 1
 cluster_id=`cat cluster_id`
 echo $date >> $logs_folder/delete_${cluster_id}.log 2>&1
 exec 9>".oci-hpc-resize.lock"
@@ -46,7 +46,17 @@ then
     exec 9>&-
     exit 1
 else
-  echo $1 >> currently_destroying
+  # Before inventory exists Terraform cannot have started configure_as.sh.
+  # A manual FORCE retains its existing semantics.
+  if [[ -n "${OCI_HPC_FAILED_BUILD_COUNT:-}" && -e inventory ]] &&
+     ! grep -Eq '^[[:space:]]*slurm[[:space:]]*=[[:space:]]*false[[:space:]]*$' inventory; then
+    if ! verdict=$(python3 "$autoscaling_folder/crontab/autoscale_slurm_disable-resize.sh" \
+        --fence-failed-build "$1" "$OCI_HPC_FAILED_BUILD_COUNT") || [[ "$verdict" != SLURM_CHECK_PASSED ]]; then
+      echo "Automatic cleanup deferred for $1; check Slurm jobs and inventory" >&2
+      exit 1
+    fi
+  fi
+  echo "$1" >> currently_destroying || exit 1
   flock -u 9
   exec 9>&-
   if [ -f $monitoring_folder/activated ]
