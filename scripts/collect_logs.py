@@ -109,14 +109,7 @@ def sosReport(host, path):
 # get console history logs
 def consoleHistoryLogs(host, path, compartment):
     if compartment is None:
-        with requests.Session() as session:
-            session.trust_env = False
-            res = session.get(
-                'http://169.254.169.254/opc/v2/instance/',
-                headers={'Authorization': 'Bearer Oracle'},
-                timeout=5,
-            )
-            res.raise_for_status()
+        res = requests.get('http://169.254.169.254/opc/v1/instance')
         compartment_id = res.json()['compartmentId']
     else:
         compartment_id = compartment
