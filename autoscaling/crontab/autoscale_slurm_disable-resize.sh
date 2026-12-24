@@ -317,13 +317,20 @@ def getTopology(clusterName):
 
 def getJobs(job_id=None):
     # Use a delimiter that is not a Slurm feature OR operator. %r is the
-    # reason code, %E the remaining dependency and %i preserves array IDs.
+    # reason code or description, %E the remaining dependency and %i preserves array IDs.
     args = ['squeue', '--local', '--noheader', '--array',
             '--states=PENDING', '--format=%T;%i;%f;%D;%P;%u;%E;%r']
     if job_id is not None:
         # Query the parent, then require an exact task/component ID below.
         args.append('--jobs=' + re.split(r'[_+]', str(job_id))[0])
     return runSlurm(args).splitlines()
+
+
+# squeue %r can return Slurm's state description instead of the short code.
+# Match the complete description before stripping comma-delimited node details.
+NODE_UNAVAILABLE_DESCRIPTION = (
+    'Nodes required for job are DOWN, DRAINED or reserved for jobs in higher priority partitions'
+)
 
 
 def creationRequests(lines, config, include_constraint=False):
@@ -338,6 +345,8 @@ def creationRequests(lines, config, include_constraint=False):
             continue
         # FUTURE nodes can produce ReqNodeNotAvail. Priority is also normal
         # for jobs behind the head of the queue during a cold start.
+        if reason == NODE_UNAVAILABLE_DESCRIPTION:
+            reason = 'ReqNodeNotAvail'
         if reason.split(',', 1)[0] not in ('Resources', 'ReqNodeNotAvail', 'Priority'):
             print('Skipping pending job {}: {}'.format(job, reason))
             continue

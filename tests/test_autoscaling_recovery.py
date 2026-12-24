@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CRON = ROOT / 'autoscaling/crontab/autoscale_slurm_disable-resize.sh'
 NAME = 'batch-q-1-cpu-x'
 NODE = 'batch-q-cpu-x-node-6'
+NODE_REASON = ('Nodes required for job are DOWN, DRAINED or reserved for jobs '
+               'in higher priority partitions')
 GEN = NAME + '_202612231020'
 
 
@@ -76,6 +78,21 @@ class RecoveryTests(unittest.TestCase):
         requests = m.creationRequests(initial, self.config, include_constraint=True)
         m.launchRequests(requests, self.config, self.used, self.current, building or {})
         return [c.args[0][4:8] for c in m.subprocess.Popen.call_args_list]
+
+    def test_controller_node_description_reaches_guard_after_recheck(self):
+        self.config[0]['name'] = 'compute'
+        self.kind.update(name='hpc-default', instance_keyword='hpc')
+        line = 'PENDING;1;(null);1;compute;opc;(null);' + NODE_REASON
+        self.assertEqual(self.launch([line], [[line]]), [['compute-1-hpc', 'hpc-default', 'compute', '1']])
+        self.m.getJobs.assert_called_once_with('1')
+
+    def test_node_description_does_not_override_hold_or_dependency(self):
+        pending = row(reason=NODE_REASON)
+        self.assertEqual(self.launch([pending], [[row(reason='JobHeldUser')]]), [])
+        self.m.getJobs.assert_called_once_with('1')
+        dependent = pending.replace(';alice;(null);', ';alice;afterok:2;')
+        self.assertEqual(self.launch([dependent, pending + ' (unknown)'], []), [])
+        self.m.getJobs.assert_not_called()
 
     def test_rejected_size_never_consumes_last_slot(self):
         self.assertEqual(self.launch([row('1', 3), row('2')], [[row('2')]]),

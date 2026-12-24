@@ -197,7 +197,7 @@ Autoscaling の計算ノードには、通常版・軽量版とも controller �
 
 既存クラスターのノード数を途中で増減する運用は、非推奨で現状対象外です。現行の cron タスクも、既存クラスターのノード数を変更せず、クラスター単位の作成・削除を行うスクリプトを有効化します。
 
-通常の毎分実行では、依存関係のない `PENDING` ジョブのうち、待機理由が `Resources`、`ReqNodeNotAvail`、`Priority` のものを作成候補とします。ユーザーや管理者による保留、開始時刻待ち、ライセンス待ち、配列ジョブの同時実行数制限などは対象外です。想定外の待機理由や管理対象外のキューは該当ジョブだけをスキップします。作成されない場合は `squeue -h -t PD -o '%i %P %E %r'` と cron ログを照合してください。
+通常の毎分実行では、依存関係のない `PENDING` ジョブのうち、待機理由が `Resources`、`ReqNodeNotAvail`、`Priority` のものを作成候補とします。`%r` が `Nodes required for job are DOWN, DRAINED or reserved for jobs in higher priority partitions` という説明文を返した場合も、初回判定と起動直前の再照会で `ReqNodeNotAvail` と同じ扱いにします。ユーザーや管理者による保留、開始時刻待ち、ライセンス待ち、配列ジョブの同時実行数制限などは対象外です。想定外の待機理由や管理対象外のキューは該当ジョブだけをスキップします。作成されない場合は `squeue -h -t PD -o '%i %P %E %r'` と cron ログを照合してください。
 
 通常の自動削除では、キュー設定で `permanent: false` が明示され、クラスター名、ノードの Feature、作成時の `cluster_options` が一致することを確認します。作成に失敗した場合も、Slurm 登録済みのノードでは DRAIN の前後にジョブを確認します。`Automatic cleanup deferred` が出た場合はリソースが残る可能性があります。ジョブ、inventory、Slurm topology、OCI の残存リソースを照合してください。手動の `delete_cluster.sh ... FORCE` はこの自動保護の対象外です。
 
