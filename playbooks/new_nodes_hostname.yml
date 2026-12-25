@@ -11,7 +11,7 @@
 
 - hosts: compute
   become: true
-  gather_facts: true
+  gather_facts: false
   vars_files:
     - "/opt/oci-hpc/conf/queues.conf"
   tasks:
