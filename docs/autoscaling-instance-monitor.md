@@ -1,6 +1,6 @@
 # Autoscaling の残存インスタンス監視
 
-Controller 上で OCI のインスタンス一覧と Slurm、ローカルのクラスター管理情報を5分ごとに照合し、想定外の残存を管理者へ通知する。対象は Autoscaling で作成した計算インスタンス。実際の請求額は取得せず、課金につながり得るリソース残存を早期に見つける。
+Controller 上で OCI のインスタンス一覧と Slurm、ローカルのクラスター管理情報を5分ごとに照合し、想定外の残存を管理者へ通知する。対象は Autoscaling で作成した計算インスタンスと、世代タグ付きの Instance Pool および Instance Configuration。実際の請求額は取得せず、課金につながり得るリソース残存を早期に見つける。
 
 クラスターを運用する管理者向けの手順である。初回は「1〜4」を順に確認し、有効化後は通知理由表と「5」を参照する。以下の導入・実環境試験は手順案であり、OCI 上での実施記録ではない。
 
@@ -28,7 +28,7 @@ Controller 上で OCI のインスタンス一覧と Slurm、ローカルのク�
 
 ## 2. 所属を確かめてから三つの情報を照合する
 
-1. 初期コンパートメント・リージョンと、現在の `queues.conf` に指定された各コンパートメント・リージョンで、OCI のインスタンス一覧を全ページ取得する。`TERMINATED` は対象外とする。
+1. 初期コンパートメント・リージョンと、現在の `queues.conf` に指定された各コンパートメント・リージョンで、OCI のインスタンス、Instance Pool、Instance Configuration の一覧を全ページ取得する。`TERMINATED` は対象外とする。
 2. 新規 Autoscaling ノードの freeform タグ `oci_hpc_autoscaling_deployment` と設定の `deployment_id` が一致するものを選ぶ。この ID は既存の `local.slurm_notification_deployment_id` を共用し、Slurm ジョブ通知や課金タグの有効・無効に依存しない。Instance Pool、Cluster Network、Compute Cluster の3経路で同じタグを付ける。
 3. タグがない既存ノードは、`autoscaling/clusters/<cluster>/inventory` の compute セクションにある `oci_instance_id` と照合する。所属タグが別デプロイを示す場合は inventory よりタグを優先して除外する。初期クラスター名も除外する。
 4. OCI の VNIC（仮想ネットワーク接続）の private IP / hostname と inventory の名前・IP を、Slurm の `NodeName` / `NodeAddr` / `NodeHostName` に照合する。OCI 表示名だけで判定しない。複数ノードに一致する場合は監視不能にする。
@@ -152,3 +152,16 @@ OCI 一覧に加えて対象インスタンスごとに VNIC を取得するた�
 旧版の `Monitor failed: RuntimeError` だけでは失敗原因を特定できない。Controller の `bin/autoscaling_instance_monitor.py` を更新し、同じ dry-run を再実行して表示される段階・操作・診断を確認する。OCI の権限エラーと Slurm の接続エラーを区別してから対応する。
 
 Python 3.6 の OCI CLI が `Python was configured to use ASCII` で停止する場合は、監視と通知の子プロセスに UTF-8 ロケールが必要。修正版は `LC_ALL=C.UTF-8` / `LANG=C.UTF-8` を明示する。旧版の監視は内部で `LC_ALL=C` を上書きするため、シェル側の export だけでは直らない。Controller の `autoscaling_instance_monitor.py` と `autoscaling_failure_notify.py` を更新する。
+
+## Pool の削除確認と残存通知
+
+新規の動的 Instance Pool と Instance Configuration にデプロイ ID、作成ごとの乱数（`oci_hpc_pool_generation`）、`parent_cluster` を記録する。作業ディレクトリには `.pool-generation` と開始時刻（UTC の Unix 秒）を示す `.pool-started` が残る。既存リソースへのタグの遡及付与は行わない。
+
+- 作成中・削除中は同一世代のマーカーとタイムアウトを照合する。通常の猶予期間を過ぎた空の Pool は `EMPTY_POOL_RETAINED`、対応する Pool がない Configuration は `CONFIGURATION_RETAINED` として通知する。所有と世代が不明なものは定期監視の対象外。
+- 通知を無効にした場合も、Pool の destroy 成功後に対象リージョン・コンパートメントの両一覧を確認する。Controller の実行主体に `inspect instance-pools` と `inspect instance-configurations` が必要。監視用ポリシーが対象としないコンパートメントでも権限を確認する。
+- 削除記録の OCID と作成世代を照合する。同名で世代がないものは、作成開始より60秒を超えて古いと確認できれば除外する。旧形式では cluster_id の時刻に時差分の余裕を取る。削除済みの Pool は除外する。
+- 残存候補や参照失敗時は削除成功扱いを保留する。作業ディレクトリ内の `.cleanup-failure` と削除ログを確認する。通知有効時は作成失敗とは別に送信待ちに保存する。State がなく削除記録を作れない場合は管理者による確認が必要。名前だけで OCI リソースを削除しない。
+
+## 配置版の確認
+
+更新後は各 Controller で `cd /opt/oci-hpc && sha256sum -c conf/autoscaling.sha256` を実行する。配置時にスケジューラーの既存の数値設定 `idle_time` を引き継いだ後のハッシュを記録する。配布元との比較には別途、配布物のハッシュも使用する。`conf/VERSION` はベース版。`git archive` でコミットから配布物を作成すると `conf/SOURCE_REVISION` にコミット ID が展開される。展開されない ZIP では配置先の値は `unknown` になる。

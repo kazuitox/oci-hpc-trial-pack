@@ -81,6 +81,14 @@ else
     fi
   fi
   echo "$1" > currently_destroying || exit 1
+  # Include older pool workspaces without generation tags.
+  verify_pool=false
+  if [[ -f .pool-generation || -f .pool-started ]] || { [[ -f instance-pool.tf ]] &&
+      grep -Eq 'variable "cluster_network".*default[[:space:]]*=[[:space:]]*false' variables.tf &&
+      grep -Eq 'variable "compute_cluster".*default[[:space:]]*=[[:space:]]*false' variables.tf; }; then
+    verify_pool=true
+    trap 'if [[ $? -ne 0 ]]; then python3 "$folder/autoscaling_pool_check.py" failed; fi' EXIT
+  fi
   flock -u 9
   exec 9>&-
   if [[ "$2" == ABANDONED || "$2" == RETRY ]]; then
@@ -187,6 +195,14 @@ else
   fi
   if [ $status_terraform_deletion -eq 0 ] && [ $status_compute_cleanup -eq 0 ]
   then
+    if [[ "$verify_pool" == true ]]; then
+      trap - EXIT
+      if ! python3 "$folder/autoscaling_pool_check.py" verify >> "$logs_folder/delete_${cluster_id}.log" 2>&1; then
+        echo "OCI cleanup unverified for $1; retaining workspace" >&2
+        [[ -f .autoscale-delete.json ]] || rm -f currently_destroying
+        exit 1
+      fi
+    fi
     echo "Successfully deleted cluster $1 in $runtime seconds"
     if [ -f $monitoring_folder/activated ]
     then

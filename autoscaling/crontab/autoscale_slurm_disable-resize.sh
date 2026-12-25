@@ -333,6 +333,28 @@ NODE_UNAVAILABLE_DESCRIPTION = (
 )
 
 
+def constrained_type(queue, constraint):
+    # slurm.conf advertises the type name and shape on each FUTURE node.
+    default = getDefaultsConfig([queue], queue['name'])['instance_type']
+    if constraint in ('', '(null)'):
+        return default
+    # Reject counts, brackets, empty terms and mixed operators whose Slurm
+    # semantics cannot be inferred from one homogeneous node type.
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+(?:[&|][A-Za-z0-9_.-]+)*', constraint):
+        return None
+    if '&' in constraint and '|' in constraint:
+        return None
+    terms = set(re.split(r'[&|]', constraint))
+    matches = []
+    for item in queue['instance_types']:
+        features = {item['name'], item.get('shape')}
+        if (terms <= features or ('|' in constraint and terms & features)):
+            matches.append(item['name'])
+    if default in matches:
+        return default
+    return matches[0] if matches else None
+
+
 def creationRequests(lines, config, include_constraint=False):
     requests = []
     for line in lines:
@@ -356,9 +378,10 @@ def creationRequests(lines, config, include_constraint=False):
                 not re.fullmatch(r'[0-9]{1,10}', count) or int(count) < 1):
             print('Skipping invalid or unmanaged job {} in {}'.format(job, partition))
             continue
-        types = {item['name'] for item in queue['instance_types']}
-        instance = next((feature for feature in constraint.split('&') if feature in types),
-                        getDefaultsConfig(config, partition)['instance_type'])
+        instance = constrained_type(queue, constraint)
+        if instance is None:
+            print('Skipping pending job {}: unsupported constraint {}'.format(job, constraint))
+            continue
         request = [int(count), instance, partition, job, user]
         if include_constraint:
             request.append(constraint)

@@ -9,30 +9,72 @@ variable "autoscaling_failure_threshold" {
   }
 }
 
+locals {
+  # git archive expands SOURCE_REVISION. Plain ZIPs can supply a revision
+  # during packaging; never infer a commit from a release number.
+  autoscaling_revision = trimspace(file("${path.module}/conf/SOURCE_REVISION"))
+  autoscaling_files = [
+    "bin/install_autoscaling_scheduler.sh", "bin/autoscaling_instance_monitor.py",
+    "bin/autoscaling_guard.py", "bin/create_cluster.sh", "bin/configure_as.sh",
+    "bin/delete_cluster.sh", "bin/initial_configure_state.py", "bin/autoscaling_recovery.py",
+    "bin/autoscaling_pool_check.py", "bin/autoscaling_failure_notify.py",
+    "autoscaling/crontab/autoscale_slurm.sh", "autoscaling/crontab/autoscale_slurm_disable-resize.sh",
+    "autoscaling/tf_init/instance-pool.tf", "autoscaling/tf_init/instance-pool-configuration.tf"
+  ]
+}
+
 # Deploy without re-running cluster setup or changing compute resources.
 resource "null_resource" "autoscaling_guard_deploy" {
   count = var.slurm_ha ? 2 : 1
   triggers = {
     controller_id = count.index == 0 ? oci_core_instance.controller.id : oci_core_instance.backup[0].id
     setup_id      = count.index == 0 ? null_resource.cluster.id : null_resource.cluster_backup[0].id
-    helper_hash = sha256(join("", [
-      filesha256("${path.module}/bin/autoscaling_guard.py"),
-      filesha256("${path.module}/bin/create_cluster.sh"),
-      filesha256("${path.module}/bin/configure_as.sh"),
-      filesha256("${path.module}/bin/delete_cluster.sh"),
-      filesha256("${path.module}/bin/initial_configure_state.py"),
-      filesha256("${path.module}/bin/autoscaling_recovery.py"),
-      filesha256("${path.module}/autoscaling/crontab/autoscale_slurm.sh"),
-      filesha256("${path.module}/autoscaling/crontab/autoscale_slurm_disable-resize.sh"),
-    ]))
+    version       = trimspace(file("${path.module}/conf/VERSION"))
+    revision      = can(regex("^[0-9a-f]{40}$", local.autoscaling_revision)) ? local.autoscaling_revision : "unknown"
+    helper_hash   = sha256(join("", [for path in local.autoscaling_files : filesha256("${path.module}/${path}")]))
     settings_hash = sha256(jsonencode([var.autoscaling_failure_threshold, local.controller_username]))
   }
-  depends_on = [null_resource.cluster, null_resource.cluster_backup]
+  depends_on = [
+    null_resource.cluster, null_resource.cluster_backup,
+    null_resource.autoscaling_failure_notification_deploy, null_resource.autoscaling_instance_monitor_deploy
+  ]
   connection {
     host        = count.index == 0 ? local.host : local.host_backup
     type        = "ssh"
     user        = local.controller_username
     private_key = tls_private_key.ssh.private_key_pem
+  }
+  provisioner "file" {
+    source      = "${path.module}/bin/install_autoscaling_scheduler.sh"
+    destination = "/opt/oci-hpc/bin/install_autoscaling_scheduler.sh"
+  }
+  provisioner "file" {
+    source      = "${path.module}/bin/autoscaling_instance_monitor.py"
+    destination = "/opt/oci-hpc/bin/autoscaling_instance_monitor.py"
+  }
+  provisioner "file" {
+    source      = "${path.module}/conf/VERSION"
+    destination = "/opt/oci-hpc/conf/VERSION"
+  }
+  provisioner "file" {
+    content     = self.triggers.revision
+    destination = "/opt/oci-hpc/conf/SOURCE_REVISION"
+  }
+  provisioner "file" {
+    source      = "${path.module}/bin/autoscaling_pool_check.py"
+    destination = "/opt/oci-hpc/bin/autoscaling_pool_check.py"
+  }
+  provisioner "file" {
+    source      = "${path.module}/bin/autoscaling_failure_notify.py"
+    destination = "/opt/oci-hpc/bin/autoscaling_failure_notify.py"
+  }
+  provisioner "file" {
+    source      = "${path.module}/autoscaling/tf_init/instance-pool-configuration.tf"
+    destination = "/opt/oci-hpc/autoscaling/tf_init/instance-pool-configuration.tf"
+  }
+  provisioner "file" {
+    source      = "${path.module}/autoscaling/tf_init/instance-pool.tf"
+    destination = "/opt/oci-hpc/autoscaling/tf_init/instance-pool.tf"
   }
   provisioner "file" {
     source      = "${path.module}/bin/autoscaling_guard.py"
@@ -64,7 +106,7 @@ resource "null_resource" "autoscaling_guard_deploy" {
   }
   provisioner "file" {
     source      = "${path.module}/autoscaling/crontab/autoscale_slurm_disable-resize.sh"
-    destination = "/opt/oci-hpc/autoscaling/crontab/autoscale_slurm_disable-resize.sh"
+    destination = "/opt/oci-hpc/autoscaling/crontab/autoscale_slurm_disable-resize.sh.new"
   }
   provisioner "file" {
     content = jsonencode({
@@ -76,6 +118,8 @@ resource "null_resource" "autoscaling_guard_deploy" {
   }
   provisioner "remote-exec" {
     inline = [
+      "set -e",
+      "bash /opt/oci-hpc/bin/install_autoscaling_scheduler.sh /opt/oci-hpc ${join(" ", local.autoscaling_files)}",
       "chmod 600 /opt/oci-hpc/conf/autoscaling_guard.json",
       "chmod 755 /opt/oci-hpc/bin/autoscaling_guard.py /opt/oci-hpc/bin/configure_as.sh /opt/oci-hpc/bin/create_cluster.sh /opt/oci-hpc/bin/delete_cluster.sh /opt/oci-hpc/autoscaling/crontab/autoscale_slurm.sh /opt/oci-hpc/autoscaling/crontab/autoscale_slurm_disable-resize.sh",
     ]

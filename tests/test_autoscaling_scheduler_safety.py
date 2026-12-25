@@ -67,6 +67,18 @@ class SchedulerSafety(unittest.TestCase):
             self.assertEqual(self.requests(job(job_id=jid).replace(';(null);2;', ';VM&large;2;')),
                              [[2, 'large', 'batch-q', jid, 'alice']])
 
+    def test_constraints_require_a_satisfying_type_and_preserve_siblings(self):
+        self.m.config[0]['instance_types'].append(dict(self.instance, name='large', shape='BM', default=False))
+        for constraint in ('absent-feature', 'standard&absent', 'VM&large', 'absent|unknown',
+                           'VM|', '[VM|BM]', 'VM&standard|large'):
+            with self.subTest(constraint=constraint):
+                bad = job().replace('(null)', constraint, 1)
+                self.assertEqual(self.requests(bad, job(job_id='6')),
+                                 [[2, 'standard', 'batch-q', '6', 'alice']])
+        for constraint, expected in [('BM', 'large'), ('BM&large', 'large'),
+                                     ('absent|large', 'large'), ('BM|VM', 'standard')]:
+            self.assertEqual(self.requests(job().replace('(null)', constraint, 1))[0][1], expected)
+
     def test_bad_rows_do_not_block_other_jobs_or_idle_deletion(self):
         self.m.getJobs.return_value = [job(), 'PENDING;bad;row', job(queue='missing'),
                                        job(job_id='bad'), job().replace(';2;', ';bad;'),

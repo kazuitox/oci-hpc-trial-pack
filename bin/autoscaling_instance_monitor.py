@@ -133,7 +133,9 @@ def local_clusters(path):
                 markers[marker] = file.stat().st_mtime
             except FileNotFoundError:
                 pass
-        clusters[folder.name] = {'members': members, 'markers': markers}
+        generation = folder / '.pool-generation'
+        clusters[folder.name] = dict(members=members, markers=markers,
+                                     generation=generation.read_text().strip() if generation.is_file() else None)
     return clusters
 
 
@@ -151,6 +153,55 @@ def queue_type(queues, cluster):
     return matches[0] if matches else None
 
 
+def pool_resources(config, region, compartment):
+    for kind in ('instance-pool', 'instance-configuration'):
+        config['_stage'] = 'OCI_' + kind.upper().replace('-', '_') + '_LIST'
+        rows = oci(config, region, ['compute-management', kind, 'list', '--all',
+                                    '--compartment-id', compartment])
+        for row in rows:
+            tags = row.get('freeform-tags') or {}
+            if tags.get(OWNER_TAG) != config['deployment_id']:
+                continue
+            generation = tags.get('oci_hpc_pool_generation')
+            cluster = tags.get('parent_cluster')
+            if not generation or not cluster or cluster in config.get('excluded_cluster_names', []):
+                continue
+            state = row.get('lifecycle-state')
+            if state == 'TERMINATED':
+                continue
+            yield dict(kind=kind, id=row['id'], cluster=cluster, generation=generation,
+                       region=region, state=state, configuration=row.get('instance-configuration-id'))
+
+
+def pool_findings(resources, instances, clusters, config, now):
+    populated = {(item.get('freeform-tags') or {}).get('oci:compute:instancepool')
+                 for item in instances}
+    attached = {item['configuration'] for item in resources if item['kind'] == 'instance-pool'}
+    result = {}
+    for item in resources:
+        local = clusters.get(item['cluster'], {})
+        same = item['generation'] == local.get('generation')
+        markers = local.get('markers', {}) if same else {}
+        if 'currently_destroying' in markers:
+            if now - markers['currently_destroying'] < config['delete_timeout_seconds']:
+                continue
+            reason = 'DELETE_STALLED'
+        elif 'currently_building' in markers:
+            if now - markers['currently_building'] < config['build_timeout_seconds']:
+                continue
+            reason = 'BUILD_STALLED'
+        elif item['kind'] == 'instance-pool':
+            if item['id'] in populated:
+                continue
+            reason = 'EMPTY_POOL_RETAINED'
+        else:
+            if item['id'] in attached:
+                continue
+            reason = 'CONFIGURATION_RETAINED'
+        result[item['id'] + ':' + reason] = dict(item, reason=reason)
+    return result
+
+
 def collect(config):
     config['_stage'] = 'LOCAL_CONFIGURATION'
     queues = yaml.safe_load(Path(config['queues_conf']).read_text(encoding='utf-8'))['queues']
@@ -163,7 +214,9 @@ def collect(config):
     scopes.add((config['region'], config['compartment_id']))
     scopes.update((item['region'], item['compartment_id']) for item in config.get('additional_scopes', []))
     instances = []
+    config['_pool_resources'] = []
     for region, compartment in sorted(scopes):
+        config['_pool_resources'].extend(pool_resources(config, region, compartment))
         config['_stage'] = 'OCI_INSTANCE_LIST'
         for instance in oci(config, region, ['compute', 'instance', 'list', '--all', '--compartment-id', compartment]):
             if not isinstance(instance, dict) or not all(instance.get(k) for k in ('id', 'lifecycle-state')):
@@ -205,7 +258,7 @@ def collect(config):
 
 
 def findings(instances, clusters, queues, nodes, busy, now, config):
-    result = {}
+    result = pool_findings(config.get('_pool_resources', []), instances, clusters, config, now)
     by_cluster = {}
     for instance in instances:
         by_cluster.setdefault(instance['cluster'], []).append(instance)
@@ -294,7 +347,7 @@ def reconcile(previous, current, now, config, send):
         mature = record['samples'] >= 2 and now - record['first_seen'] >= config['grace_seconds']
         due = record['last_sent'] is None or now - record['last_sent'] >= config['repeat_seconds']
         if mature and due:
-            body = ('想定外の計算インスタンス残存、または監視不能を検出しました。\n'
+            body = ('想定外の計算リソース残存、または監視不能を検出しました。\n'
                     '実際の請求額を確認した通知ではありません。自動削除は行いません。\n'
                     'First observed (UTC): {}\n{}\n'
                     '管理者は OCI / Slurm / 作成・削除ログと実行中ジョブを照合してください。').format(

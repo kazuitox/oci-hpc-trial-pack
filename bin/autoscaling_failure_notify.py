@@ -50,6 +50,12 @@ def oci_environment():
     return env
 
 
+def instance_principal(path):
+    if not path.is_file():
+        return True
+    return json.loads(path.read_text()).get("instance_principal", True)
+
+
 def oci_json(config, *args):
     command = [oci_executable(), *args, "--region", config["region"],
                "--max-retries", "0", "--connection-timeout", "5", "--read-timeout", "12"]
@@ -59,8 +65,8 @@ def oci_json(config, *args):
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 universal_newlines=True, encoding="utf-8", errors="replace",
                                 timeout=20, check=True, env=oci_environment())
-        return json.loads(result.stdout).get("data", [])
-    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        return json.loads(result.stdout)["data"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
         detail = getattr(error, "stderr", None) or error
         diagnostic = "{}: {}".format(args[:3], clean(detail, 300))
         config.setdefault("_lookup_errors", []).append(diagnostic)
@@ -102,6 +108,9 @@ def created_resources(config, mode, cluster, started):
     for resource in resources:
         if resource.get("display-name") != cluster:
             continue
+        generation = (resource.get("freeform-tags") or {}).get("oci_hpc_pool_generation")
+        if generation and config.get("_generation") and generation != config["_generation"]:
+            continue
         created = parse_time(resource.get("time-created"))
         if created is not None and created >= started - 60:
             matches.append((name, resource.get("id")))
@@ -131,7 +140,10 @@ def work_request_details(config, workspace, mode, cluster, started):
     }[mode]
     resources = [(kind, resource_id) for kind, resource_id in state_resources(workspace)
                  if kind in allowed]
-    discovered = created_resources(config, mode, cluster, started)
+    marker = workspace / ".pool-generation"
+    if mode == "pool" and marker.is_file():
+        config["_generation"] = marker.read_text().strip()
+    discovered = [] if mode == "pool" and resources else created_resources(config, mode, cluster, started)
     resources = list(dict.fromkeys(resources + discovered))
     if mode == "network":
         # OCI creates the pool inside the CN. Terraform may only track the CN,
@@ -308,7 +320,7 @@ def retry(config, spool):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("report", "retry"))
+    parser.add_argument("action", choices=("report", "retry", "diagnose"))
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--cluster")
     parser.add_argument("--queue")
@@ -319,7 +331,16 @@ def main(argv=None):
     parser.add_argument("--started", type=int)
     parser.add_argument("--log", type=Path)
     parser.add_argument("--workspace", type=Path)
+    parser.add_argument("--region")
+    parser.add_argument("--compartment")
     args = parser.parse_args(argv)
+    if args.action == "diagnose":
+        if oci_executable() == "oci":
+            print("OCI CLI unavailable; skipping Work Request diagnostics for " + args.cluster)
+            return 1
+        config = dict(region=args.region, compartment_id=args.compartment, instance_principal=instance_principal(args.config))
+        print(work_request_details(config, args.workspace, args.mode, args.cluster, args.started))
+        return 0
     try:
         config = json.loads(args.config.read_text(encoding="utf-8"))
     except (OSError, ValueError):

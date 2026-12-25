@@ -144,6 +144,18 @@ do
   fi
 done
 
+if [ "$compute_cluster" = "true" ]; then
+  failure_mode=compute
+elif [ "$cluster_network" = "true" ]; then
+  failure_mode=network
+else
+  failure_mode=pool
+fi
+if [[ "$failure_mode" == pool ]]; then
+  date -u +%s > .pool-started || exit 1
+  python3 -c 'import uuid; print(uuid.uuid4().hex)' > .pool-generation || exit 1
+fi
+
 status=1
 for ADName in $ADNames
 do
@@ -213,43 +225,17 @@ do
     then
         ERROR_MSG=`cat $logs_folder/create_$2_${date}.log | grep Error:`
     fi
-    # The autoscaling cron may omit the controller user's CLI install directory.
-    oci_cli=$(command -v oci)
-    if [[ -z "$oci_cli" ]]; then
-      for candidate in "$HOME/.local/bin/oci" "$HOME/bin/oci" /usr/local/bin/oci /usr/bin/oci; do
-        if [[ -f "$candidate" && -x "$candidate" ]]; then
-          oci_cli="$candidate"
-          break
-        fi
-      done
-    fi
-    inst_pool_work_request_error_messages=""
-    cn_work_request_error_messages=""
-    if [[ -n "$oci_cli" ]]; then
-      compartment_ocid=`curl -sH "Authorization: Bearer Oracle" -L http://169.254.169.254/opc/v2/instance/ | jq -r '.compartmentId // empty'`
-
-      inst_pool_ocid=`"$oci_cli" compute-management instance-pool list --compartment-id "$compartment_ocid"  --auth instance_principal --region "$region" --all --display-name "$2" | jq -r '.data | sort_by(."time-created" | split(".") | .[0] | strptime("%Y-%m-%dT%H:%M:%S")) | .[-1].id // empty'` >> $logs_folder/create_$2_${date}.log 2>&1
-      if [[ -n "$inst_pool_ocid" ]]; then
-          requestID=`"$oci_cli" work-requests work-request list --compartment-id "$compartment_ocid"  --auth instance_principal --region "$region" --all --resource-id "$inst_pool_ocid" | jq -r '.data | .[] | select(."operation-type"=="LaunchInstancesInPool") | .id'` >> $logs_folder/create_$2_${date}.log 2>&1
-          inst_pool_work_request_error_messages=`"$oci_cli" work-requests work-request-error list --work-request-id "$requestID" --auth instance_principal --region "$region" --all | jq -r '.data | .[] | .message '` >> $logs_folder/create_$2_${date}.log 2>&1
-      fi
-      if [ "$inst_pool_work_request_error_messages" == "" ] && [ "$cluster_network" == "true" ]
-      then
-          cn_ocid=`"$oci_cli" compute-management cluster-network list --compartment-id "$compartment_ocid"  --auth instance_principal --region "$region" --all --display-name "$2" | jq -r '.data | sort_by(."time-created" | split(".") | .[0] | strptime("%Y-%m-%dT%H:%M:%S")) | .[-1].id // empty'` >> $logs_folder/create_$2_${date}.log 2>&1
-          if [[ -n "$cn_ocid" ]]; then
-            requestID=`"$oci_cli" work-requests work-request list --compartment-id "$compartment_ocid"  --auth instance_principal --region "$region" --all --resource-id "$cn_ocid" | jq -r '.data | .[] | select(."operation-type"=="CreateClusterNetworkReservation") | .id'` >> $logs_folder/create_$2_${date}.log 2>&1
-            cn_work_request_error_messages=`"$oci_cli" work-requests work-request-log-entry list --work-request-id "$requestID" --auth instance_principal --region "$region" --all | jq -r '.data | .[] | .message '` >> $logs_folder/create_$2_${date}.log 2>&1
-          fi
-      fi
-    else
-      echo "OCI CLI unavailable; skipping Work Request diagnostics for $2" | tee -a "$logs_folder/create_$2_${date}.log"
-    fi
     echo "Could not create $2 with $1 nodes in $runtime seconds"
-    echo "$ERROR_MSG $inst_pool_work_request_error_messages $cn_work_request_error_messages" | tee -a  $logs_folder/create_$2_${date}.log 2>&1
+    echo "$ERROR_MSG" | tee -a "$logs_folder/create_$2_${date}.log"
+    work_details=$(python3 "$folder/autoscaling_failure_notify.py" diagnose \
+      --mode "$failure_mode" --cluster "$2" --started "$start" --workspace . \
+      --region "$region" --compartment "$targetCompartment" 2>&1)
+    printf '%s\n' "$work_details" | tee -a "$logs_folder/create_$2_${date}.log"
 
     if [ -f $monitoring_folder/activated ]
     then
-      mysql -u $ENV_MYSQL_USER -p$ENV_MYSQL_PASS -e "use $ENV_MYSQL_DATABASE_NAME; INSERT INTO cluster_log.errors_timeserie (cluster_id,state,error_log,error_type,nodes,created_on_m,class_name) VALUES ('$2_${date}','creation','$logs_folder/create_$2_${date}.log','$ERROR_MSG $inst_pool_work_request_error_messages $cn_work_request_error_messages','$1','$end_timestamp','$4');" >> $logs_folder/create_$2_${date}.log 2>&1
+      error_hex=$(printf '%s\n%s' "$ERROR_MSG" "$work_details" | od -An -v -tx1 | tr -d '[:space:]')
+      mysql -u $ENV_MYSQL_USER -p$ENV_MYSQL_PASS -e "use $ENV_MYSQL_DATABASE_NAME; INSERT INTO cluster_log.errors_timeserie (cluster_id,state,error_log,error_type,nodes,created_on_m,class_name) VALUES ('$2_${date}','creation','$logs_folder/create_$2_${date}.log',UNHEX('$error_hex'),'$1','$end_timestamp','$4');" >> $logs_folder/create_$2_${date}.log 2>&1
       mysql -u $ENV_MYSQL_USER -p$ENV_MYSQL_PASS -e "use $ENV_MYSQL_DATABASE_NAME; UPDATE cluster_log.clusters SET state='deleting',creation_error='`tail $logs_folder/create_$2_${date}.log | grep Error`' WHERE id='$2_${date}';" >> $logs_folder/create_$2_${date}.log 2>&1
     fi
   fi
@@ -257,13 +243,6 @@ done
 
 if [ $status -ne 0 ]
 then
-  if [ "$compute_cluster" = "true" ]; then
-    failure_mode=compute
-  elif [ "$cluster_network" = "true" ]; then
-    failure_mode=network
-  else
-    failure_mode=pool
-  fi
   # Queue and attempt details are saved before FORCE cleanup removes the workspace.
   python3 "$folder/autoscaling_failure_notify.py" report \
     --cluster "$2" --queue "$4" --instance-type "$3" --nodes "$1" \

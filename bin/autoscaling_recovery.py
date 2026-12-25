@@ -64,6 +64,10 @@ def identity(folder):
     names = re.findall(r'variable\s+"cluster_name"\s*\{\s*default\s*=\s*"([^"]+)"', variables)
     if names != [folder.name]:
         raise ValueError('Terraform cluster name mismatch')
+    for name in ('.pool-generation', '.pool-started'):
+        marker = folder / name
+        if marker.exists():
+            variables += '\n' + name + '=' + text(marker)
     return cluster, hashlib.sha256(variables.encode()).hexdigest()
 
 

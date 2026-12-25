@@ -6,6 +6,8 @@ resource "oci_identity_policy" "autoscaling_instance_monitor" {
   name           = "autoscaling-instance-monitor-${local.slurm_notification_identity_suffix}"
   description    = "Read-only instance reconciliation on the controller."
   statements = [
+    "Allow dynamic-group ${oci_identity_dynamic_group.autoscaling_failure_controllers[0].name} to inspect instance-pools in compartment id ${var.targetCompartment}",
+    "Allow dynamic-group ${oci_identity_dynamic_group.autoscaling_failure_controllers[0].name} to inspect instance-configurations in compartment id ${var.targetCompartment}",
     "Allow dynamic-group ${oci_identity_dynamic_group.autoscaling_failure_controllers[0].name} to read instances in compartment id ${var.targetCompartment}",
     "Allow dynamic-group ${oci_identity_dynamic_group.autoscaling_failure_controllers[0].name} to read virtual-network-family in compartment id ${var.targetCompartment}",
   ]

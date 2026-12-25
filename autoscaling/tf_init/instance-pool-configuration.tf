@@ -1,8 +1,17 @@
+locals {
+  pool_ownership = fileexists(".pool-generation") ? {
+    "oci_hpc_autoscaling_deployment" = var.slurm_notification_deployment_id
+    "oci_hpc_pool_generation"        = trimspace(file(".pool-generation"))
+    "parent_cluster"                 = local.cluster_name
+  } : {}
+}
+
 resource "oci_core_instance_configuration" "instance_pool_configuration" {
   count          = var.cluster_network ? 0 : 1
   depends_on     = [oci_core_app_catalog_subscription.mp_image_subscription]
   compartment_id = var.targetCompartment
   display_name   = local.cluster_name
+  freeform_tags  = local.pool_ownership
 
   instance_details {
     instance_type = "compute"
