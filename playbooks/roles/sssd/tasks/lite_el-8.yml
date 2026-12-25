@@ -6,34 +6,21 @@
     owner: 'root'
     group: 'root'
     mode: '0600'
-  notify: restart sssd
-
-- name: Update /etc/sssd/sssd.conf
-  lineinfile:
-    path: /etc/sssd/sssd.conf
-    line: "ldap_tls_reqcert = allow"
-    state: present
-  notify: restart sssd
+  vars:
+    sssd_ldap_tls_reqcert: allow
+  register: sssd_configuration
 
 - name: Copy CA certificate
   copy:
     src: "{{ ssl_ca_cert }}"
     dest: /etc/openldap/certs/cluster-ca.crt
+  register: sssd_ca_certificate
 
 - name: Adjust OpenLDAP client TLS configuration
   lineinfile:
     path: '/etc/openldap/ldap.conf'
     line: 'TLS_CACERT   /etc/openldap/certs/cluster-ca.crt'
-
-- name: Enable sssd service
-  systemd:
-    name: sssd
-    enabled: "yes"
-
-- name: Start sssd service
-  systemd:
-    name: sssd
-    state: started
+  register: sssd_ldap_client_configuration
 
 - name: Update sshd configuration
   lineinfile: 
@@ -43,5 +30,20 @@
   notify: restart sshd
 
 - name: Setting up the system to use sssd for authentication
-  command: authconfig --enablemkhomedir --enablesssd --enablesssdauth --update
+  # Leave service startup to systemd tasks after configuring PAM and NSS.
+  command: authconfig --enablemkhomedir --enablesssd --enablesssdauth --update --nostart
   changed_when: false
+
+- name: Apply SSSD service configuration
+  systemd:
+    name: sssd
+    enabled: true
+    state: >-
+      {{ 'restarted' if (sssd_configuration.changed or sssd_ca_certificate.changed
+         or sssd_ldap_client_configuration.changed) else 'started' }}
+
+- name: Ensure oddjobd is running for home directory creation
+  systemd:
+    name: oddjobd
+    enabled: true
+    state: started
