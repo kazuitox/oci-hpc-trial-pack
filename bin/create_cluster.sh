@@ -213,29 +213,36 @@ do
     then
         ERROR_MSG=`cat $logs_folder/create_$2_${date}.log | grep Error:`
     fi
-    comp_tmp=`curl -sH "Authorization: Bearer Oracle" -L http://169.254.169.254/opc/v2/instance/ | jq .compartmentId`
-    compartment_ocid=${comp_tmp:1:-1}
-
-    inst_pool_ocid=`oci compute-management instance-pool list --compartment-id $compartment_ocid  --auth instance_principal --region $region --all --display-name $2 | jq '.data | sort_by(."time-created" | split(".") | .[0] | strptime("%Y-%m-%dT%H:%M:%S")) |.[-1] .id'` >> $logs_folder/create_$2_${date}.log 2>&1
-    if [ "$inst_pool_ocid" == "" ]
-    then
-        inst_pool_work_request_error_messages=""
-    else
-        requestID=`oci work-requests work-request list --compartment-id $compartment_ocid  --auth instance_principal --region $region --all --resource-id ${inst_pool_ocid:1:-1} | jq '.data | .[] | select(."operation-type"=="LaunchInstancesInPool") | .id'` >> $logs_folder/create_$2_${date}.log 2>&1
-        inst_pool_work_request_error_messages=`oci work-requests work-request-error list --work-request-id ${requestID:1:-1} --auth instance_principal --region $region --all | jq '.data | .[] | .message '` >> $logs_folder/create_$2_${date}.log 2>&1
-    fi
-    if [ "$inst_pool_work_request_error_messages" == "" ] && [ "$cluster_network" == "true" ]
-    then
-        cn_ocid=`oci compute-management cluster-network list --compartment-id $compartment_ocid  --auth instance_principal --region $region --all --display-name $2 | jq '.data | sort_by(."time-created" | split(".") | .[0] | strptime("%Y-%m-%dT%H:%M:%S")) |.[-1] .id'` >> $logs_folder/create_$2_${date}.log 2>&1
-        if [ "$cn_ocid" == "" ]
-        then
-          cn_work_request_error_messages=""
-        else
-          requestID=`oci work-requests work-request list --compartment-id $compartment_ocid  --auth instance_principal --region $region --all --resource-id ${cn_ocid:1:-1} | jq '.data | .[] | select(."operation-type"=="CreateClusterNetworkReservation") | .id'` >> $logs_folder/create_$2_${date}.log 2>&1
-          cn_work_request_error_messages=`oci work-requests work-request-log-entry list --work-request-id ${requestID:1:-1} --auth instance_principal --region $region --all | jq '.data | .[] | .message '` >> $logs_folder/create_$2_${date}.log 2>&1
+    # The autoscaling cron may omit the controller user's CLI install directory.
+    oci_cli=$(command -v oci)
+    if [[ -z "$oci_cli" ]]; then
+      for candidate in "$HOME/.local/bin/oci" "$HOME/bin/oci" /usr/local/bin/oci /usr/bin/oci; do
+        if [[ -f "$candidate" && -x "$candidate" ]]; then
+          oci_cli="$candidate"
+          break
         fi
+      done
+    fi
+    inst_pool_work_request_error_messages=""
+    cn_work_request_error_messages=""
+    if [[ -n "$oci_cli" ]]; then
+      compartment_ocid=`curl -sH "Authorization: Bearer Oracle" -L http://169.254.169.254/opc/v2/instance/ | jq -r '.compartmentId // empty'`
+
+      inst_pool_ocid=`"$oci_cli" compute-management instance-pool list --compartment-id "$compartment_ocid"  --auth instance_principal --region "$region" --all --display-name "$2" | jq -r '.data | sort_by(."time-created" | split(".") | .[0] | strptime("%Y-%m-%dT%H:%M:%S")) | .[-1].id // empty'` >> $logs_folder/create_$2_${date}.log 2>&1
+      if [[ -n "$inst_pool_ocid" ]]; then
+          requestID=`"$oci_cli" work-requests work-request list --compartment-id "$compartment_ocid"  --auth instance_principal --region "$region" --all --resource-id "$inst_pool_ocid" | jq -r '.data | .[] | select(."operation-type"=="LaunchInstancesInPool") | .id'` >> $logs_folder/create_$2_${date}.log 2>&1
+          inst_pool_work_request_error_messages=`"$oci_cli" work-requests work-request-error list --work-request-id "$requestID" --auth instance_principal --region "$region" --all | jq -r '.data | .[] | .message '` >> $logs_folder/create_$2_${date}.log 2>&1
+      fi
+      if [ "$inst_pool_work_request_error_messages" == "" ] && [ "$cluster_network" == "true" ]
+      then
+          cn_ocid=`"$oci_cli" compute-management cluster-network list --compartment-id "$compartment_ocid"  --auth instance_principal --region "$region" --all --display-name "$2" | jq -r '.data | sort_by(."time-created" | split(".") | .[0] | strptime("%Y-%m-%dT%H:%M:%S")) | .[-1].id // empty'` >> $logs_folder/create_$2_${date}.log 2>&1
+          if [[ -n "$cn_ocid" ]]; then
+            requestID=`"$oci_cli" work-requests work-request list --compartment-id "$compartment_ocid"  --auth instance_principal --region "$region" --all --resource-id "$cn_ocid" | jq -r '.data | .[] | select(."operation-type"=="CreateClusterNetworkReservation") | .id'` >> $logs_folder/create_$2_${date}.log 2>&1
+            cn_work_request_error_messages=`"$oci_cli" work-requests work-request-log-entry list --work-request-id "$requestID" --auth instance_principal --region "$region" --all | jq -r '.data | .[] | .message '` >> $logs_folder/create_$2_${date}.log 2>&1
+          fi
+      fi
     else
-        cn_work_request_error_messages=""
+      echo "OCI CLI unavailable; skipping Work Request diagnostics for $2" | tee -a "$logs_folder/create_$2_${date}.log"
     fi
     echo "Could not create $2 with $1 nodes in $runtime seconds"
     echo "$ERROR_MSG $inst_pool_work_request_error_messages $cn_work_request_error_messages" | tee -a  $logs_folder/create_$2_${date}.log 2>&1
