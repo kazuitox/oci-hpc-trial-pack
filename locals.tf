@@ -7,6 +7,13 @@ locals {
       operating_system_version = "8.10"
       username                 = "opc"
     }
+    OracleLinux9 = {
+      source_uri               = "https://objectstorage.ap-tokyo-1.oraclecloud.com/p/kN-Pq1CzYf71Uj6y_E0nEjnZYF8Btl6Js1jFHJ3DuRFHeWeZI5-Sp508lgMyyAzZ/n/idqcucnenh88/b/kazuito-bucket/o/Oracle-Linux-9.8-2026.11.20-0-KERNEL-RHCK-DOCA-OFED-3.5.0-2026.12.10-0_hpc-trial-pack-compute-image-v1.0.oci"
+      display_name             = "Oracle-Linux-9.8-2026.11.20-0-KERNEL-RHCK-DOCA-OFED-3.5.0-2026.12.10-0_hpc-trial-pack-compute-image-v1.0"
+      operating_system         = "Oracle Linux"
+      operating_system_version = "9.8"
+      username                 = "opc"
+    }
     "Ubuntu24.04" = {
       source_uri               = "https://objectstorage.ap-tokyo-1.oraclecloud.com/p/vPqvrTncSwkqWKvL7SuKYGucWCzzr3TiO7LnV7zQKjGYginyf80Ntb07SFYJxUrk/n/idqcucnenh88/b/kazuito-bucket/o/Canonical-Ubuntu-24.04-2026.02.28-0-6.8-DOCA-OFED-3.2.1-2026.05.05-0-image-v1.3"
       display_name             = "Canonical-Ubuntu-24.04-2026.02.28-0-6.8-DOCA-OFED-3.2.1-2026.05.05-0-image-v1.3"
@@ -22,13 +29,14 @@ locals {
     operating_system_version = "24.04"
   }
   simple_mode                         = var.ui_mode == "SIMPLE"
-  cluster_os_key                      = contains(["Ubuntu 24.04", "Ubuntu24.04"], var.cluster_os) ? "Ubuntu24.04" : "OracleLinux8"
+  cluster_os_key                      = replace(var.cluster_os, " ", "")
   simple_compute_image                = local.simple_compute_images[local.cluster_os_key]
   simple_preinstalled_compute_image   = local.cluster_os_key == "Ubuntu24.04" ? true : var.use_preinstalled_compute_image
-  effective_use_marketplace_image     = local.simple_mode ? !local.simple_preinstalled_compute_image : var.use_marketplace_image
+  simple_ol9_platform_image           = local.simple_mode && local.cluster_os_key == "OracleLinux9" && !local.simple_preinstalled_compute_image
+  effective_use_marketplace_image     = local.simple_mode ? !local.simple_preinstalled_compute_image && !local.simple_ol9_platform_image : var.use_marketplace_image
   effective_import_compute_image      = local.simple_mode ? local.simple_preinstalled_compute_image : var.import_compute_image_from_object_storage
   use_imported_compute_image           = local.effective_import_compute_image && !local.effective_use_marketplace_image
-  use_imported_compute_image_for_controller = local.simple_mode && local.use_imported_compute_image
+  use_imported_compute_image_for_controller = local.simple_mode && local.use_imported_compute_image && local.cluster_os_key != "OracleLinux9"
   import_gpgpu_compute_image          = local.simple_mode && local.cluster_os_key == "Ubuntu24.04" && var.import_gpcpu_image_from_object_storage
   effective_use_marketplace_image_controller = local.use_imported_compute_image_for_controller ? false : var.use_marketplace_image_controller
   compute_image_source_uri            = local.simple_mode && local.simple_preinstalled_compute_image ? local.simple_compute_image.source_uri : var.compute_image_source_uri
@@ -56,7 +64,9 @@ locals {
     [for compatibility in oci_core_shape_management.compute_node_custom_image_compatible_shapes : compatibility.image_id],
   )))
   image_ocid = local.use_imported_compute_image ? local.imported_compute_image_ocid : (
-    var.unsupported ? var.image_ocid : var.image
+    local.simple_ol9_platform_image ? data.oci_core_images.ol9_compute[0].images[0].id : (
+      var.unsupported ? var.image_ocid : var.image
+    )
   )
   custom_controller_image_ocid = var.unsupported_controller ? var.unsupported_controller_image : var.custom_controller_image
   custom_login_image_ocid = var.unsupported_login ? var.unsupported_login_image : var.custom_login_image

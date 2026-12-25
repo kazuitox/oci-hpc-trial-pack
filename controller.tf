@@ -591,6 +591,17 @@ provisioner "file" {
     }
   }
 
+  provisioner "file" {
+    content     = "${var.slurm_ol9_rpm_par_url}\n"
+    destination = "/home/${local.controller_username}/.ssh/slurm_ol9_rpm_par_url"
+    connection {
+      host        = local.host
+      type        = "ssh"
+      user        = local.controller_username
+      private_key = tls_private_key.ssh.private_key_pem
+    }
+  }
+
   provisioner "remote-exec" {
     inline = [
       "#!/bin/bash",
@@ -602,6 +613,10 @@ provisioner "file" {
       "chmod 755 /opt/oci-hpc/samples/*.sh",
       "chmod 600 /opt/oci-hpc/autoscaling/credentials/key.pem",
       "echo ${var.configure} > /tmp/configure.conf",
+      "chmod 600 ~/.ssh/slurm_ol9_rpm_par_url || exit 1",
+      "SLURM_OL9_RPM_PAR_URL=$(cat ~/.ssh/slurm_ol9_rpm_par_url) || exit 1",
+      "rm -f ~/.ssh/slurm_ol9_rpm_par_url || exit 1",
+      "export SLURM_OL9_RPM_PAR_URL",
       "timeout 3h /opt/oci-hpc/bin/configure.sh | tee /opt/oci-hpc/logs/initial_configure.log",
       "exit_code=$${PIPESTATUS[0]}",
       "/opt/oci-hpc/bin/initial_monitoring.sh",

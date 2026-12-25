@@ -7,6 +7,7 @@
     disable_gpg_check_var: True
   include_role:
     name: safe_yum
+  when: not slurm_packages_preinstalled | default(false) | bool
 
 - name: Render systemd units for slurm, slurmdbd and munge
   become: true

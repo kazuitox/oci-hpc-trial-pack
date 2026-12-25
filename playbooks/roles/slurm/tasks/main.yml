@@ -19,5 +19,12 @@
 - include_tasks: el8.yml
   when: ansible_os_family == 'RedHat' and ansible_distribution == 'OracleLinux' and ansible_distribution_major_version == '8'
 
+- name: Configure Slurm on Oracle Linux 9 compute nodes
+  include_tasks: el9.yml
+  when:
+    - ansible_distribution == 'OracleLinux'
+    - ansible_distribution_major_version == '9'
+    - "'compute' in group_names or 'compute_to_destroy' in group_names"
+
 - include_tasks: ubuntu.yml
   when: ansible_distribution == 'Ubuntu'

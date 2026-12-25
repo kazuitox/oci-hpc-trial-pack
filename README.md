@@ -157,6 +157,14 @@ HPC_OL8
 
 ## Autoscaling
 
+### Oracle Linux 9 の Slurm RPM
+
+Resource Manager のシンプルモードで Oracle Linux 9 を選び、「必要パッケージがインストール済みの Compute Image を使用」を有効にすると、OL9.8 の Custom Image をインポートし、計算ノード用の `queues.conf` に登録します。チェックを外した場合は、選択したシェイプに対応する OL9 の Platform Image を使用します。
+
+OL8 コントローラーの初回デプロイで EL9 の Slurm RPM も取得するには、コントローラーと同じ Slurm バージョンの EL9 RPM を OCI Object Storage の `slurm/ol9/` に置き、そのプレフィックスの読み取り用 PAR を Resource Manager の「Oracle Linux 9 用 Slurm RPM の読み取り PAR」に設定します。Terraform 変数名は `slurm_ol9_rpm_par_url` です。URL は `/o/` までを入力します。
+
+コントローラーが RPM を取得して、OL8 と同じ `download_path/slurm_rpms` に配置します。NFS の既定値では `/nfs/cluster/slurm_rpms` です。OL9 の計算ノードでは、必要なバージョンの Slurm と MUNGE がイメージに入っていれば、そのパッケージを使います。パッケージが不足している場合は共有ディレクトリの RPM をインストールします。手動配置済みの場合は、PAR を空欄のまま使えます。コントローラーで Ansible を直接実行する場合は、実行環境の `SLURM_OL9_RPM_PAR_URL` からも設定できます。
+
 ### 管理者へのメール通知
 
 Resource Manager の「Autoscaling 管理者メール通知」で「管理者へのメール通知を有効化」を選び、共通の管理者メールアドレスを指定します。この1項目で、自動作成の復旧・作成失敗・連続失敗による停止・残存インスタンス監視の通知が有効になります。同じ OCI Notifications Topic / EMAIL Subscription を使います。残存監視の詳細は [検出ケース・導入・運用手順](docs/autoscaling-instance-monitor.md)を参照してください。

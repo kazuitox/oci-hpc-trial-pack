@@ -110,8 +110,8 @@ variable "cluster_os" {
   default = "Oracle Linux 8"
 
   validation {
-    condition     = contains(["Oracle Linux 8", "OracleLinux8", "Ubuntu 24.04", "Ubuntu24.04"], var.cluster_os)
-    error_message = "cluster_os must be Oracle Linux 8 or Ubuntu 24.04."
+    condition     = contains(["Oracle Linux 8", "OracleLinux8", "Oracle Linux 9", "OracleLinux9", "Ubuntu 24.04", "Ubuntu24.04"], var.cluster_os)
+    error_message = "cluster_os must be Oracle Linux 8, Oracle Linux 9, or Ubuntu 24.04."
   }
 }
 variable "use_preinstalled_compute_image" {
@@ -172,6 +172,12 @@ variable "ood_vnc_gpu_image_operating_system_version" {
   default = "8.10"
 }
 variable "slurm" { default = true }
+variable "slurm_ol9_rpm_par_url" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Optional read-only Object Storage PAR base URL for the Slurm RPMs under slurm/ol9/."
+}
 variable "slurm_ha" { default = false }
 variable "cost_tags_enabled" {
   type        = bool

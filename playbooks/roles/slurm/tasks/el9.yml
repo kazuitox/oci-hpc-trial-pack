@@ -1,0 +1,66 @@
+---
+- name: Set up Oracle Linux 9 compute nodes
+  vars:
+    slurm_repos: "ol9_appstream,ol9_codeready_builder,ol9_developer_EPEL"
+    slurm_use_staged_rpms: true
+    slurm_packages_preinstalled: "{{ el9_slurm_installed.rc | default(1) == 0 }}"
+  when:
+    - "'compute' in group_names"
+    - not destroy | bool
+  block:
+    - name: Check for the required Slurm runtime packages on the image
+      ansible.builtin.command:
+        argv:
+          - rpm
+          - -q
+          - "slurm-{{ slurm_version }}.el9.x86_64"
+          - "slurm-slurmd-{{ slurm_version }}.el9.x86_64"
+          - "slurm-libpmi-{{ slurm_version }}.el9.x86_64"
+          - "slurm-pam_slurm-{{ slurm_version }}.el9.x86_64"
+          - munge
+          - munge-libs
+      register: el9_slurm_installed
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Download the Oracle Linux 9 Slurm RPMs when a PAR is configured
+      ansible.builtin.include_tasks: download_el9.yml
+      run_once: true
+      when:
+        - download_path != '/tmp'
+        - slurm_ol9_rpm_par_url | length > 0
+
+    - name: Check that the EL9 Slurm RPMs are accessible from the node
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      loop: "{{ slurm_common_packages + slurm_compute_packages }}"
+      loop_control:
+        label: "{{ item | basename }}"
+      register: el9_slurm_rpm
+      failed_when: not (el9_slurm_rpm.stat.isreg | default(false))
+      when: not slurm_packages_preinstalled | bool
+
+    - name: Install the Oracle Linux 9 developer repository definitions
+      become: true
+      ansible.builtin.dnf:
+        name: oraclelinux-developer-release-el9
+        state: present
+        lock_timeout: 180
+      when: not slurm_packages_preinstalled | bool
+
+    - name: Configure common Slurm components from staged RPMs
+      ansible.builtin.include_tasks: common.yml
+
+    - name: Configure and start slurmd
+      ansible.builtin.include_tasks: "compute{{ rack_aware_playbook_suffix }}.yml"
+
+    - name: Clean up temporary Slurm files
+      ansible.builtin.include_tasks: cleanup.yml
+
+- name: Remove Oracle Linux 9 compute nodes from Slurm
+  ansible.builtin.include_tasks: "destroy{{ rack_aware_playbook_suffix }}.yml"
+  when: destroy | bool

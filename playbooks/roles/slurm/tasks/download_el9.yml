@@ -1,0 +1,24 @@
+---
+- name: Create the shared Slurm RPM directory
+  become: true
+  ansible.builtin.file:
+    path: "{{ download_path }}/slurm_rpms"
+    state: directory
+  delegate_to: 127.0.0.1
+
+- name: Download the Oracle Linux 9 Slurm RPMs from Object Storage
+  block:
+    - name: Download each EL9 Slurm RPM using the configured PAR
+      ansible.builtin.get_url:
+        url: "{{ slurm_ol9_rpm_par_url.rstrip('/') }}/{{ [slurm_ol9_rpm_prefix.strip('/'), item] | reject('equalto', '') | join('/') }}"
+        dest: "{{ download_path }}/slurm_rpms/{{ item }}"
+        mode: "0644"
+      loop: "{{ slurm_all_packages | map('regex_replace', '[.]el[0-9]+[.]', '.el9.') | list }}"
+      no_log: true
+      delegate_to: 127.0.0.1
+  rescue:
+    - name: Report the EL9 Slurm RPM download failure
+      ansible.builtin.fail:
+        msg: >-
+          Could not download the Oracle Linux 9 Slurm RPMs. Check the read-only PAR,
+          object prefix, package filenames and controller connectivity to Object Storage.

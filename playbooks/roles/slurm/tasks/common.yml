@@ -71,6 +71,7 @@
     package_repo: "{{ slurm_repos }}"
   include_role:
     name: safe_yum
+  when: not slurm_packages_preinstalled | default(false) | bool
 
 - name: Create Slurm RPM directory
   become: true
@@ -103,7 +104,7 @@
     url: "https://objectstorage.eu-frankfurt-1.oraclecloud.com/p/lQBJduG5m6xQWauRMPkouaOoliEHbbDIqgfQXou050XAcDav2UveFlRjvFv-0JIn/n/hpc_limited_availability/b/source/o/slurm/{{ item }}"
     dest: "{{ download_path }}/slurm_rpms"
   with_items: "{{slurm_all_packages}}"
-  when: ansible_os_family == 'RedHat' and download_path == '/tmp'
+  when: ansible_os_family == 'RedHat' and download_path == '/tmp' and not slurm_use_staged_rpms | default(false) | bool
 
 - name: Download slurm .deb
   get_url:
@@ -118,7 +119,7 @@
     url: "https://objectstorage.eu-frankfurt-1.oraclecloud.com/p/lQBJduG5m6xQWauRMPkouaOoliEHbbDIqgfQXou050XAcDav2UveFlRjvFv-0JIn/n/hpc_limited_availability/b/source/o/slurm/{{ item }}"
     dest: "{{ download_path }}/slurm_rpms"
   with_items: "{{slurm_all_packages}}"
-  when: ansible_os_family == 'RedHat' and download_path != '/tmp'
+  when: ansible_os_family == 'RedHat' and download_path != '/tmp' and not slurm_use_staged_rpms | default(false) | bool
   delegate_to: 127.0.0.1
   run_once: true  
 
@@ -138,7 +139,7 @@
     disable_gpg_check_var: True
   include_role:
     name: safe_yum
-  when: ansible_os_family == 'RedHat'
+  when: ansible_os_family == 'RedHat' and not slurm_packages_preinstalled | default(false) | bool
 
 - name: Add Environment variable file for SLurm
   become: true
@@ -221,9 +222,9 @@
   include_tasks: common_pyxis.yml
   when: pyxis|bool
 
-- name: Include pyxis prolog files
+- name: Include bundled PMIx setup
   include_tasks: common_pmix.yml
-  when: ansible_os_family == 'RedHat'
+  when: ansible_os_family == 'RedHat' and not slurm_use_staged_rpms | default(false) | bool
 
 - name: Ensure prolog directory exists
   become: true

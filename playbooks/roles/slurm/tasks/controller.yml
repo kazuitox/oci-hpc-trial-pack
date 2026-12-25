@@ -20,6 +20,15 @@
         slurm_repos: "ol8_developer_EPEL,ol8_codeready_builder"
       when: (not destroy|bool) and ((initial|bool) or (not initial|bool and ('compute' in group_names)))
 
+    - name: Download the Oracle Linux 9 Slurm RPMs during initial deployment
+      ansible.builtin.include_tasks: download_el9.yml
+      when:
+        - "'controller' in group_names"
+        - initial | bool
+        - not destroy | bool
+        - download_path != '/tmp'
+        - slurm_ol9_rpm_par_url | length > 0
+
     - name: run server directives ol8 controller
       include_tasks: server.yml
       vars:
