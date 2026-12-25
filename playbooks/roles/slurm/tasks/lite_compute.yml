@@ -59,8 +59,8 @@
     owner: munge
     group: munge
     mode: '0400'
-  notify: restart munge
 
+# Use the final key before starting slurmd.
 - name: restart munge
   become: true
   service:

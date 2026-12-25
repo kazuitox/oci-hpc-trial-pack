@@ -5,6 +5,7 @@
   become: true
   vars: 
     destroy: false
+  # Collect fresh facts after hostname preparation for the following compute plays.
   gather_facts: true
   roles: 
     - timezone
@@ -14,6 +15,7 @@
     - boot-volume
 
 - hosts: compute
+  gather_facts: false
   become: true
   tasks: 
     - include_role: 
@@ -21,6 +23,7 @@
       when: localdisk | default(true) | bool
 
 - hosts: compute
+  gather_facts: false
   become: true
   tasks:
     - include_role:
@@ -29,7 +32,7 @@
 
 - hosts: compute
   become: true
-  gather_facts: true
+  gather_facts: false
   tasks: 
     - include_role: 
         name: healthchecks
@@ -38,6 +41,7 @@
   become: true
   vars: 
     destroy: false
+  # Refresh compute facts after storage setup and collect facts for the other hosts.
   gather_facts: true
   roles: 
     - etc-hosts
@@ -59,6 +63,7 @@
       when: scratch_nfs|default(true)|bool
 
 - hosts: compute
+  gather_facts: false
   become: true
   
   tasks: 
@@ -82,6 +87,7 @@
       when: scratch_nfs|default(true)|bool
 
 - hosts: compute
+  gather_facts: false
   become: true
   vars_files:
     - "/opt/oci-hpc/playbooks/roles/openldap/defaults/main.yml"
@@ -94,12 +100,13 @@
 
 - hosts: compute
   become: true
-  gather_facts: true
+  gather_facts: false
   tasks: 
     - include_role:
         name: hyperthreading
 
 - hosts: compute
+  gather_facts: false
   become: true
   tasks:
     - include_role:
@@ -134,12 +141,14 @@
       when: add_nfs|default(false)|bool or create_fss|default(false)|bool
      
 - hosts: compute
+  gather_facts: false
   tasks:  
     - include_role: 
         name: latency_check
       when: cluster_network|bool and latency_check|bool
 
 - hosts: compute
+  gather_facts: false
   become: true
   tasks: 
     - include_role: 
@@ -148,7 +157,7 @@
 
 - hosts: compute
   become: true
-  gather_facts: true
+  gather_facts: false
   tasks:
     - include_role:
         name: desktop
@@ -163,6 +172,7 @@
         - queue | default('') == 'dcv'
 
 - hosts: compute, slurm_backup
+  gather_facts: false
   vars:
     destroy: false
     initial: false
