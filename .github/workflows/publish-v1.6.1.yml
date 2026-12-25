@@ -1,0 +1,71 @@
+name: Publish OCI HPC Trial Pack v1.6.1
+on:
+  push:
+    branches:
+      - release/v1.6.1-publish
+
+permissions:
+  contents: write
+
+concurrency: publish-v1.6.1
+
+jobs:
+  publish:
+    if: github.event.created
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Package and publish the merged tree
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: 2b6a684535f507e584feb54267229ef7c1c1554b
+        run: |
+          set -euo pipefail
+          release_tag=v1.6.1
+          archive="oci-hpc-trial-pack-${release_tag}.zip"
+          remote_url="https://github.com/${GITHUB_REPOSITORY}.git"
+
+          test "$GITHUB_REPOSITORY" = 'kazuitox/oci-hpc-trial-pack'
+          cd "$RUNNER_TEMP"
+          git init release-source
+          git -C release-source fetch --depth=1 "$remote_url" "$RELEASE_COMMIT"
+          test "$(git -C release-source rev-parse FETCH_HEAD)" = "$RELEASE_COMMIT"
+
+          if git ls-remote --exit-code "$remote_url" "refs/tags/$release_tag"; then
+              printf 'Tag %s already exists.\n' "$release_tag" >&2
+              exit 1
+          else
+              status=$?
+              test "$status" -eq 2 || exit "$status"
+          fi
+
+          git -C release-source archive --format=zip --output="$RUNNER_TEMP/$archive" "$RELEASE_COMMIT"
+          unzip -tq "$archive"
+          unzip -Z1 "$archive" | grep -Fx 'controller.tf'
+          sha256sum "$archive" > "$archive.sha256"
+          sha256sum -c "$archive.sha256"
+
+          cat > release-notes.md <<'RELEASE_NOTES'
+          OCI HPC Trial Pack v1.6.1 では、OCI インスタンスのメタデータ取得を IMDSv2 に揃え、軽量版 Autoscaling の計算ノード起動時に重複していた処理を減らしました。
+
+          ### OCI メタデータサービス
+
+          - OCI のコントローラー、HA バックアップ、自動増設用インスタンスプールで、従来の IMDSv1 エンドポイントを無効にしました。
+          - コンソール履歴収集スクリプトは、コンパートメント情報を IMDSv2 から取得します。取得にタイムアウトを設定し、HTTP エラーを明示的に処理します。
+
+          ### 軽量版 Autoscaling
+
+          - Ansible のホスト情報（facts）を後続の Play で再利用します。実環境では、計算ノード1台あたりの収集がホスト名準備で2回から1回、本セットアップで13回から2回になりました。
+          - Munge の再起動を、クラスタの鍵を配布してから `slurmd` を起動するまでの1回にまとめました。
+          - Oracle Linux 8 では、PAM/NSS の構成と SSSD のサービス操作を分けました。初回は1回起動し、稼働中に設定や CA 証明書が変わった場合だけ再起動します。実ジョブで新規ノード上の SSSD・oddjobd の稼働と認証設定の整合性を確認しました。
+
+          ### 配布ファイル
+
+          - `oci-hpc-trial-pack-v1.6.1.zip` は、Terraform 構成を ZIP の直下に配置した OCI Resource Manager 用の配布パッケージです。
+          - `oci-hpc-trial-pack-v1.6.1.zip.sha256` で ZIP のチェックサムを確認できます。
+          RELEASE_NOTES
+
+          gh release create "$release_tag" "$archive" "$archive.sha256" \
+              --repo "$GITHUB_REPOSITORY" --target "$RELEASE_COMMIT" \
+              --title "OCI HPC Trial Pack $release_tag" --notes-file release-notes.md
