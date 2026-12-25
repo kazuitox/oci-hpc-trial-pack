@@ -29,8 +29,13 @@ conf_folder=$folder/../conf
 logs_folder=$folder/../logs
 queues_conf=$conf_folder/queues.conf
 
-cp -r "$autoscaling_folder/tf_init" "$autoscaling_folder/clusters/$2" || exit 1
+# Never copy into an existing (possibly recovering) Terraform workspace.
+mkdir "$autoscaling_folder/clusters/$2" || exit 1
 cd "$autoscaling_folder/clusters/$2" || exit 1
+exec 8>.autoscale-operation.lock || exit 1
+flock -n 8 || exit 1
+cp -R "$autoscaling_folder/tf_init/." . || exit 1
+touch .before-first-apply .before-configure || exit 1
 
 # --- queues.conf から各種設定値を取得 ---
 shape=`yq eval ".queues.[] | select(.name == \"$4\") | .instance_types.[] | select(.name == \"$3\") | .shape " $queues_conf`
@@ -143,8 +148,16 @@ status=1
 for ADName in $ADNames
 do
 
-  echo $1 $3 $4 >> currently_building
-  echo $3 $4 > cluster_options
+  # Only retry another AD while all candidate nodes are still FUTURE.
+  if [ -e inventory ] && ! grep -Eq '^[[:space:]]*slurm[[:space:]]*=[[:space:]]*false[[:space:]]*$' inventory; then
+    verdict=$(python3 "$autoscaling_folder/crontab/autoscale_slurm_disable-resize.sh" --check-ad-retry "$2" "$1") || break
+    [[ "$verdict" == SLURM_CHECK_PASSED ]] || break
+  fi
+  echo "$2_${date}" > cluster_id || exit 1
+  echo "$3 $4" > cluster_options || exit 1
+  if [[ "$debug" == 0 && "${OCI_HPC_AUTOMATIC_CREATE:-}" == 1 ]]; then
+    cp cluster_id .autoscale-build || exit 1
+  fi
 
   # variables.tf へ置換（##TAGS## は esc_tags を使用）
   sed "s~##NODES##~$1~g;s~##NAME##~$2~g;s~##SHAPE##~$shape~g;s~##CN##~$cluster_network~g;s~##QUEUE##~${4}~g;s~##COMP##~${targetCompartment}~g;s~##AD##~${ADName}~g;s~##BOOT##~${boot_volume_size}~g;s~##USE_LOCAL_BLOCK_VOLUME##~${use_local_block_volume}~g;s~##LOCAL_BLOCK_VOLUME_SIZE##~${local_block_volume_size}~g;s~##LOCAL_BLOCK_VOLUME_PERFORMANCE##~${esc_local_block_volume_performance}~g;s~##LOCAL_BLOCK_VOLUME_MOUNT_POINT##~${esc_local_block_volume_mount_point}~g;s~##USEMP##~${use_marketplace_image}~g;s~##IMAGE##~${image}~g;s~##OCPU##~${instance_pool_ocpus}~g;s~##MEM##~${instance_pool_memory}~g;s~##CUSTOM_MEM##~${instance_pool_custom_memory}~g;s~##MP_LIST##~${marketplace_listing}~g;s~##HT##~${hyperthreading}~g;s~##INST_TYPE##~$3~g;s~##TAGS##~${esc_tags}~g;s~##REGION##~${region}~g;s~##PRIVATE_SUBNET_ID##~${private_subnet_id}~g;s~##PRIVATE_SUBNET##~${private_subnet}~g;s~##CC##~$compute_cluster~g" $conf_folder/variables.tf > variables.tf
@@ -152,7 +165,7 @@ do
   echo "Started to build $2"
   start=`date -u +%s`
   start_timestamp=`date -u +'%F %T'`
-  echo $2_${date} > cluster_id
+  echo "$1 $3 $4" > .building.tmp && mv .building.tmp currently_building || exit 1
   if [ -f $monitoring_folder/activated ]
   then
     source $monitoring_folder/env
@@ -171,6 +184,7 @@ do
   echo `date -u '+%Y%m%d%H%M'` >> $logs_folder/create_$2_${date}.log 2>&1
   if terraform init >> $logs_folder/create_$2_${date}.log 2>&1
   then
+    rm -f .before-first-apply || exit 1
     terraform apply -auto-approve -parallelism 1 >> $logs_folder/create_$2_${date}.log 2>&1
     status=$?
   else
@@ -199,29 +213,36 @@ do
     then
         ERROR_MSG=`cat $logs_folder/create_$2_${date}.log | grep Error:`
     fi
-    comp_tmp=`curl -sH "Authorization: Bearer Oracle" -L http://169.254.169.254/opc/v2/instance/ | jq .compartmentId`
-    compartment_ocid=${comp_tmp:1:-1}
-
-    inst_pool_ocid=`oci compute-management instance-pool list --compartment-id $compartment_ocid  --auth instance_principal --region $region --all --display-name $2 | jq '.data | sort_by(."time-created" | split(".") | .[0] | strptime("%Y-%m-%dT%H:%M:%S")) |.[-1] .id'` >> $logs_folder/create_$2_${date}.log 2>&1
-    if [ "$inst_pool_ocid" == "" ]
-    then
-        inst_pool_work_request_error_messages=""
-    else
-        requestID=`oci work-requests work-request list --compartment-id $compartment_ocid  --auth instance_principal --region $region --all --resource-id ${inst_pool_ocid:1:-1} | jq '.data | .[] | select(."operation-type"=="LaunchInstancesInPool") | .id'` >> $logs_folder/create_$2_${date}.log 2>&1
-        inst_pool_work_request_error_messages=`oci work-requests work-request-error list --work-request-id ${requestID:1:-1} --auth instance_principal --region $region --all | jq '.data | .[] | .message '` >> $logs_folder/create_$2_${date}.log 2>&1
-    fi
-    if [ "$inst_pool_work_request_error_messages" == "" ] && [ "$cluster_network" == "true" ]
-    then
-        cn_ocid=`oci compute-management cluster-network list --compartment-id $compartment_ocid  --auth instance_principal --region $region --all --display-name $2 | jq '.data | sort_by(."time-created" | split(".") | .[0] | strptime("%Y-%m-%dT%H:%M:%S")) |.[-1] .id'` >> $logs_folder/create_$2_${date}.log 2>&1
-        if [ "$cn_ocid" == "" ]
-        then
-          cn_work_request_error_messages=""
-        else
-          requestID=`oci work-requests work-request list --compartment-id $compartment_ocid  --auth instance_principal --region $region --all --resource-id ${cn_ocid:1:-1} | jq '.data | .[] | select(."operation-type"=="CreateClusterNetworkReservation") | .id'` >> $logs_folder/create_$2_${date}.log 2>&1
-          cn_work_request_error_messages=`oci work-requests work-request-log-entry list --work-request-id ${requestID:1:-1} --auth instance_principal --region $region --all | jq '.data | .[] | .message '` >> $logs_folder/create_$2_${date}.log 2>&1
+    # The autoscaling cron may omit the controller user's CLI install directory.
+    oci_cli=$(command -v oci)
+    if [[ -z "$oci_cli" ]]; then
+      for candidate in "$HOME/.local/bin/oci" "$HOME/bin/oci" /usr/local/bin/oci /usr/bin/oci; do
+        if [[ -f "$candidate" && -x "$candidate" ]]; then
+          oci_cli="$candidate"
+          break
         fi
+      done
+    fi
+    inst_pool_work_request_error_messages=""
+    cn_work_request_error_messages=""
+    if [[ -n "$oci_cli" ]]; then
+      compartment_ocid=`curl -sH "Authorization: Bearer Oracle" -L http://169.254.169.254/opc/v2/instance/ | jq -r '.compartmentId // empty'`
+
+      inst_pool_ocid=`"$oci_cli" compute-management instance-pool list --compartment-id "$compartment_ocid"  --auth instance_principal --region "$region" --all --display-name "$2" | jq -r '.data | sort_by(."time-created" | split(".") | .[0] | strptime("%Y-%m-%dT%H:%M:%S")) | .[-1].id // empty'` >> $logs_folder/create_$2_${date}.log 2>&1
+      if [[ -n "$inst_pool_ocid" ]]; then
+          requestID=`"$oci_cli" work-requests work-request list --compartment-id "$compartment_ocid"  --auth instance_principal --region "$region" --all --resource-id "$inst_pool_ocid" | jq -r '.data | .[] | select(."operation-type"=="LaunchInstancesInPool") | .id'` >> $logs_folder/create_$2_${date}.log 2>&1
+          inst_pool_work_request_error_messages=`"$oci_cli" work-requests work-request-error list --work-request-id "$requestID" --auth instance_principal --region "$region" --all | jq -r '.data | .[] | .message '` >> $logs_folder/create_$2_${date}.log 2>&1
+      fi
+      if [ "$inst_pool_work_request_error_messages" == "" ] && [ "$cluster_network" == "true" ]
+      then
+          cn_ocid=`"$oci_cli" compute-management cluster-network list --compartment-id "$compartment_ocid"  --auth instance_principal --region "$region" --all --display-name "$2" | jq -r '.data | sort_by(."time-created" | split(".") | .[0] | strptime("%Y-%m-%dT%H:%M:%S")) | .[-1].id // empty'` >> $logs_folder/create_$2_${date}.log 2>&1
+          if [[ -n "$cn_ocid" ]]; then
+            requestID=`"$oci_cli" work-requests work-request list --compartment-id "$compartment_ocid"  --auth instance_principal --region "$region" --all --resource-id "$cn_ocid" | jq -r '.data | .[] | select(."operation-type"=="CreateClusterNetworkReservation") | .id'` >> $logs_folder/create_$2_${date}.log 2>&1
+            cn_work_request_error_messages=`"$oci_cli" work-requests work-request-log-entry list --work-request-id "$requestID" --auth instance_principal --region "$region" --all | jq -r '.data | .[] | .message '` >> $logs_folder/create_$2_${date}.log 2>&1
+          fi
+      fi
     else
-        cn_work_request_error_messages=""
+      echo "OCI CLI unavailable; skipping Work Request diagnostics for $2" | tee -a "$logs_folder/create_$2_${date}.log"
     fi
     echo "Could not create $2 with $1 nodes in $runtime seconds"
     echo "$ERROR_MSG $inst_pool_work_request_error_messages $cn_work_request_error_messages" | tee -a  $logs_folder/create_$2_${date}.log 2>&1
@@ -231,7 +252,6 @@ do
       mysql -u $ENV_MYSQL_USER -p$ENV_MYSQL_PASS -e "use $ENV_MYSQL_DATABASE_NAME; INSERT INTO cluster_log.errors_timeserie (cluster_id,state,error_log,error_type,nodes,created_on_m,class_name) VALUES ('$2_${date}','creation','$logs_folder/create_$2_${date}.log','$ERROR_MSG $inst_pool_work_request_error_messages $cn_work_request_error_messages','$1','$end_timestamp','$4');" >> $logs_folder/create_$2_${date}.log 2>&1
       mysql -u $ENV_MYSQL_USER -p$ENV_MYSQL_PASS -e "use $ENV_MYSQL_DATABASE_NAME; UPDATE cluster_log.clusters SET state='deleting',creation_error='`tail $logs_folder/create_$2_${date}.log | grep Error`' WHERE id='$2_${date}';" >> $logs_folder/create_$2_${date}.log 2>&1
     fi
-    rm currently_building
   fi
 done
 
@@ -253,8 +273,15 @@ then
     echo "Failed to queue autoscaling failure notification" >> "$logs_folder/create_$2_${date}.log"
   if [ $debug -eq 0 ]
   then
-    $folder/delete_cluster.sh $2 FORCE
+    if OCI_HPC_FAILED_BUILD_COUNT="$1" $folder/delete_cluster.sh $2 FORCE; then
+      rm -f currently_building
+    elif [[ ! -f .autoscale-build || -f .autoscale-delete.json ]]; then
+      rm -f currently_building
+    else
+      echo "Leaving interrupted build for scheduler review: $2" >&2
+    fi
   else
+    rm -f currently_building
     echo "The cluster $2 will not be deleted as we are in debug mode"
   fi
 fi

@@ -14,6 +14,11 @@ inventory_path=$folder/../autoscaling/clusters/$1
 variables_path=$inventory_path/variables.tf
 configure_stage_path=$inventory_path/.initial-configure-stage
 
+# Persist the registration boundary before any setup can make a node schedulable.
+if [ -f "$inventory_path/.before-configure" ]; then
+  mv "$inventory_path/.before-configure" "$inventory_path/.slurm-configure-started" || exit 1
+fi
+
 is_autoscaling_compute_deployment()
 {
   [ -f "$inventory_path/inventory" ] \

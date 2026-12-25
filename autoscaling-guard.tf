@@ -18,6 +18,10 @@ resource "null_resource" "autoscaling_guard_deploy" {
     helper_hash = sha256(join("", [
       filesha256("${path.module}/bin/autoscaling_guard.py"),
       filesha256("${path.module}/bin/create_cluster.sh"),
+      filesha256("${path.module}/bin/configure_as.sh"),
+      filesha256("${path.module}/bin/delete_cluster.sh"),
+      filesha256("${path.module}/bin/initial_configure_state.py"),
+      filesha256("${path.module}/bin/autoscaling_recovery.py"),
       filesha256("${path.module}/autoscaling/crontab/autoscale_slurm.sh"),
       filesha256("${path.module}/autoscaling/crontab/autoscale_slurm_disable-resize.sh"),
     ]))
@@ -33,6 +37,22 @@ resource "null_resource" "autoscaling_guard_deploy" {
   provisioner "file" {
     source      = "${path.module}/bin/autoscaling_guard.py"
     destination = "/opt/oci-hpc/bin/autoscaling_guard.py"
+  }
+  provisioner "file" {
+    source      = "${path.module}/bin/autoscaling_recovery.py"
+    destination = "/opt/oci-hpc/bin/autoscaling_recovery.py"
+  }
+  provisioner "file" {
+    source      = "${path.module}/bin/initial_configure_state.py"
+    destination = "/opt/oci-hpc/bin/initial_configure_state.py"
+  }
+  provisioner "file" {
+    source      = "${path.module}/bin/delete_cluster.sh"
+    destination = "/opt/oci-hpc/bin/delete_cluster.sh"
+  }
+  provisioner "file" {
+    source      = "${path.module}/bin/configure_as.sh"
+    destination = "/opt/oci-hpc/bin/configure_as.sh"
   }
   provisioner "file" {
     source      = "${path.module}/bin/create_cluster.sh"
@@ -57,7 +77,7 @@ resource "null_resource" "autoscaling_guard_deploy" {
   provisioner "remote-exec" {
     inline = [
       "chmod 600 /opt/oci-hpc/conf/autoscaling_guard.json",
-      "chmod 755 /opt/oci-hpc/bin/autoscaling_guard.py /opt/oci-hpc/bin/create_cluster.sh /opt/oci-hpc/autoscaling/crontab/autoscale_slurm.sh /opt/oci-hpc/autoscaling/crontab/autoscale_slurm_disable-resize.sh",
+      "chmod 755 /opt/oci-hpc/bin/autoscaling_guard.py /opt/oci-hpc/bin/configure_as.sh /opt/oci-hpc/bin/create_cluster.sh /opt/oci-hpc/bin/delete_cluster.sh /opt/oci-hpc/autoscaling/crontab/autoscale_slurm.sh /opt/oci-hpc/autoscaling/crontab/autoscale_slurm_disable-resize.sh",
     ]
   }
 }

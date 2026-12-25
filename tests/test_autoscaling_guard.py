@@ -426,6 +426,8 @@ class AutoscalingGuardTests(unittest.TestCase):
                 mock.patch.object(module, 'getstatus_slurm', return_value=(
                     [[1, 'hpc-default', 'compute', 1, 'opc']], [['idle-cluster']],
                     {}, [], [], {}, {}, {})), \
+                mock.patch.object(module, 'recoverWorkspaces', create=True), \
+                mock.patch.object(module, 'stillPending', return_value=True, create=True), \
                 mock.patch.object(module, 'getJobConfig', return_value={'instance_keyword': 'hpc'}), \
                 mock.patch.object(module, 'getQueueLimits', return_value={
                     'max_cluster_count': 10, 'max_cluster_size': 10, 'max_number_nodes': 10}), \
@@ -435,7 +437,9 @@ class AutoscalingGuardTests(unittest.TestCase):
                                   create=True) as delete, \
                 contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             exec(compile('\nautoscaling = getAutoscaling()\n' + main, str(path), 'exec'), module.__dict__)
-        self.assertFalse(Path(module.lockfile).exists())
+        # A stable inode is necessary for flock; check release, not unlink.
+        with open(module.lockfile, 'r+') as stream:
+            guard.fcntl.flock(stream, guard.fcntl.LOCK_EX | guard.fcntl.LOCK_NB)
         self.assertNotIn('Traceback', output.getvalue())
         return output.getvalue(), launch, delete
 

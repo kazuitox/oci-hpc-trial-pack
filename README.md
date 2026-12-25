@@ -197,6 +197,16 @@ Autoscaling の計算ノードには、通常版・軽量版とも controller �
 
 既存クラスターのノード数を途中で増減する運用は、非推奨で現状対象外です。現行の cron タスクも、既存クラスターのノード数を変更せず、クラスター単位の作成・削除を行うスクリプトを有効化します。
 
+通常の毎分実行では、依存関係のない `PENDING` ジョブのうち、待機理由が `Resources`、`ReqNodeNotAvail`、`Priority` のものを作成候補とします。`%r` が `Nodes required for job are DOWN, DRAINED or reserved for jobs in higher priority partitions` という説明文を返した場合も、初回判定と起動直前の再照会で `ReqNodeNotAvail` と同じ扱いにします。ユーザーや管理者による保留、開始時刻待ち、ライセンス待ち、配列ジョブの同時実行数制限などは対象外です。想定外の待機理由や管理対象外のキューは該当ジョブだけをスキップします。作成されない場合は `squeue -h -t PD -o '%i %P %E %r'` と cron ログを照合してください。
+
+通常の自動削除では、キュー設定で `permanent: false` が明示され、クラスター名、ノードの Feature、作成時の `cluster_options` が一致することを確認します。作成に失敗した場合も、Slurm 登録済みのノードでは DRAIN の前後にジョブを確認します。`Automatic cleanup deferred` が出た場合はリソースが残る可能性があります。ジョブ、inventory、Slurm topology、OCI の残存リソースを照合してください。手動の `delete_cluster.sh ... FORCE` はこの自動保護の対象外です。
+
+通常版とリサイズ版の cron は `/opt/oci-hpc/autoscaling/clusters/.scheduler.lock` を共有します。ファイルが残るのは正常です。プロセス終了時に OS がロックを解放するため、ファイルを削除しないでください。旧版から更新する場合は旧 cron と進行中の作成・削除が終了したことを確認し、両 cron、`create_cluster.sh`、`configure_as.sh`、`delete_cluster.sh`、`initial_configure_state.py`、`autoscaling_recovery.py` を一緒に反映してください。
+
+毎分実行するリサイズ無効版は、クラスター数、単一クラスターのサイズ、作成中を含む合計ノード数を確認します。起動直前に Slurm へ再照会し、ジョブ ID（配列要素を含む）、ユーザー、キュー、ノード数、制約、インスタンスタイプが一致し、引き続き作成対象の場合だけ Guard を起動します。上限超過、ジョブの変更、再照会の失敗、プロセス起動失敗は後続の要求の枠を消費しません。再照会後のキャンセルに対する実行中の Terraform の強制停止は行いません。
+
+作成・削除の中断は次回の cron で検査します。処理を実行中のワークスペースは対象外です。Slurm から対象が消えた場合にも、削除開始時の記録と Terraform の管理対象を確認して再試行します。削除を保留した場合の確認項目と再試行の上限は [Autoscaling の中断と復旧](docs/autoscaling-recovery.md) を参照してください。
+
 Autoscaling の設定ファイルはコントローラ上の次のパスに配置されます。
 
 ```text
@@ -218,7 +228,7 @@ conf/queues.conf.example
 - `max_cluster_size`: 1 クラスターあたりの最大ノード数。
 - `max_cluster_count`: 同時に保持できる最大クラスター数。
 - `cluster_network` / `compute_cluster`: 作成方式を指定します。
-- `ad`: 複数 AD を空白区切りで指定すると、作成失敗時に別 AD を試行します。
+- `ad`: 複数 AD を空白区切りで指定すると、作成失敗時に別 AD を試行します。Slurm 用の inventory ができた後は、全対象ノードがまだ `FUTURE` と確認できる場合に限って次の AD を試します。
 - `hyperthreading`: 対応する **AMD VM** の Instance Pool では、`false` で HT Off、`true` で HT On を OCI 起動時に指定します。Intel VM の HT Off は対象外で、`false` を指定すると `slurm_config.sh` による設定反映時にエラーになります。直接作成する経路でも Terraform が作成前に拒否します。VM にはキューの値を使用し、BM 向けの `BIOS` / `SMT` 設定とは独立して制御します。
 - `use_local_block_volume`: 各 Compute node 専用の一時 Block Volume をアタッチします。
 - `local_block_volume_size`: ノードごとの Block Volume サイズ（50 GB 以上の整数）です。

@@ -1,4 +1,7 @@
 #!/bin/python3
+import fcntl
+import ipaddress
+from pathlib import Path
 import subprocess
 import datetime
 import time
@@ -11,7 +14,7 @@ import re
 import uuid
 import shutil
 
-lockfile = "/tmp/autoscaling_lock"
+lockfile = '/opt/oci-hpc/autoscaling/clusters/.scheduler.lock'
 queues_conf_file = "/opt/oci-hpc/conf/queues.conf"
 idle_time = 600
 script_path = '/opt/oci-hpc/bin'
@@ -57,10 +60,13 @@ def stateTokens(snapshot):
     return {part.strip('*').upper() for part in snapshot['State'].split('+') if part}
 
 
-def getNodeSnapshot(node):
+def getNodeSnapshot(node, include_future=False):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', node):
         raise SafetyCheckError('Invalid node name: ' + node)
-    output = runSlurm(['scontrol', '--local', '--oneliner', 'show', 'node', node])
+    args = ['scontrol', '--local', '--oneliner']
+    if include_future:
+        args.append('--future')
+    output = runSlurm(args + ['show', 'node', node])
     fields = dict(re.findall(r'(?:^|\s)([A-Za-z][A-Za-z0-9_]*)=(\S+)', output))
     if (fields.get('NodeName') != node or not fields.get('State') or
             not fields.get('CPUAlloc', '').isdigit()):
@@ -151,27 +157,43 @@ def waitForDeleteAcceptance(cluster_name, process):
     raise SafetyCheckError('delete_cluster.sh acceptance is unknown', outcome_unknown=True)
 
 
-def deleteClusterSafely(cluster_name):
+def drainForDeletion(nodes, snapshots, reason, owned_drains):
+    ensureNoJobs(nodes)
+    for node in nodes:
+        if 'DRAIN' not in stateTokens(snapshots[node]):
+            runSlurm(['scontrol', 'update', 'NodeName=' + node,
+                      'State=DRAIN', 'Reason=' + reason])
+            owned_drains.append((node, snapshots[node]['Reason'], reason))
+
+
+def restoreDrains(owned_drains):
+    for node, previous_reason, reason in owned_drains:
+        try:
+            snapshot = getNodeSnapshot(node)
+            if snapshot['Reason'] == reason and 'DRAIN' in stateTokens(snapshot):
+                runSlurm(['scontrol', 'update', 'NodeName=' + node,
+                          'State=UNDRAIN', 'Reason=' + previous_reason])
+        except SafetyCheckError as error:
+            print('Could not undo autoscaling DRAIN on {}: {}'.format(node, error), flush=True)
+
+
+def deleteClusterSafely(cluster_name, expected_nodes=None):
     owned_drains = []
     handoff = 'not_started'
     reason = 'autoscale-delete-' + uuid.uuid4().hex
     try:
         cluster_dir = os.path.join(clusters_path, cluster_name)
-        for marker in ('currently_building', 'currently_destroying'):
+        for marker in ('currently_building', 'currently_destroying', '.autoscale-delete.json'):
             if os.path.isfile(os.path.join(cluster_dir, marker)):
                 raise SafetyCheckError('Cluster has ' + marker)
         nodes = getTopology(cluster_name)
+        if expected_nodes is not None and set(nodes) != set(expected_nodes):
+            raise SafetyCheckError('Cluster members differ from the validated node list')
         snapshots = {node: getNodeSnapshot(node) for node in nodes}
         for node in nodes:
             if not nodeMayBeDeleted(node, snapshots[node]):
                 raise SafetyCheckError('Node is busy or has not been idle long enough: ' + node)
-        ensureNoJobs(nodes)
-        for node in nodes:
-            if 'DRAIN' not in stateTokens(snapshots[node]):
-                runSlurm(['scontrol', 'update', 'NodeName=' + node,
-                          'State=DRAIN', 'Reason=' + reason])
-                owned_drains.append((node, snapshots[node]['Reason']))
-
+        drainForDeletion(nodes, snapshots, reason, owned_drains)
         if set(getTopology(cluster_name)) != set(nodes):
             raise SafetyCheckError('Cluster membership changed during deletion check')
         for node in nodes:
@@ -179,7 +201,7 @@ def deleteClusterSafely(cluster_name):
             if 'DRAIN' not in stateTokens(snapshot) or not nodeMayBeDeleted(node, snapshot):
                 raise SafetyCheckError('Node became busy or recently active: ' + node)
         ensureNoJobs(nodes)
-        process = subprocess.Popen([script_path + '/delete_cluster.sh', cluster_name])
+        process = subprocess.Popen([script_path + '/delete_cluster.sh', cluster_name, 'AUTO', ','.join(sorted(nodes))])
         handoff = 'unknown'
         waitForDeleteAcceptance(cluster_name, process)
         handoff = 'accepted'
@@ -192,14 +214,77 @@ def deleteClusterSafely(cluster_name):
         return False
     finally:
         if handoff in ('not_started', 'rejected'):
-            for node, previous_reason in owned_drains:
-                try:
-                    snapshot = getNodeSnapshot(node)
-                    if snapshot['Reason'] == reason and 'DRAIN' in stateTokens(snapshot):
-                        runSlurm(['scontrol', 'update', 'NodeName=' + node,
-                                  'State=UNDRAIN', 'Reason=' + previous_reason])
-                except SafetyCheckError as error:
-                    print('Could not undo autoscaling DRAIN on {}: {}'.format(node, error), flush=True)
+            restoreDrains(owned_drains)
+
+
+def failedBuildNodes(name, count, config, inventory='inventory'):
+    # Inventory aliases may change during setup. Use the same subnet rank as
+    # the hostname role, including nodes not yet in the active topology.
+    from initial_configure_state import inventory_identity
+    identity = inventory_identity(str(inventory))
+    values = {}
+    with open(inventory) as inventory:
+        for line in inventory:
+            key, sep, value = line.partition('=')
+            if sep and key.strip() in ('private_subnet', 'queue', 'instance_type'):
+                if key.strip() in values:
+                    raise SafetyCheckError('Duplicate inventory setting')
+                values[key.strip()] = value.strip()
+    queue = values['queue']
+    instance = values['instance_type']
+    if (identity['cluster_name'] != name or (count is not None and len(identity['members']) != count) or
+            not managedDynamicCluster(config, name, queue, instance)):
+        raise SafetyCheckError('Unverified failed cluster identity or membership')
+    keyword = parseClusterName(config, name)[2]
+    network = ipaddress.ip_network(values['private_subnet'])
+    nodes = []
+    for address in identity['members'].values():
+        ip = ipaddress.ip_address(address)
+        if ip not in network:
+            raise SafetyCheckError('Compute address outside private subnet')
+        nodes.append('{}-{}-node-{}'.format(queue, keyword, int(ip) - int(network.network_address) + 1))
+    return sorted(nodes)
+
+
+def fenceFailedBuild(name, count, config, retry=False, saved_nodes=None):
+    # Failure cleanup does not require a 600s idle period. FUTURE placeholders
+    # are already unschedulable. Every registered node must pass both checks.
+    def members():
+        if saved_nodes is not None and not os.path.lexists('inventory'):
+            return saved_nodes
+        return failedBuildNodes(name, count, config)
+
+    nodes = members()
+    if saved_nodes is not None and nodes != saved_nodes:
+        raise SafetyCheckError('Deletion inventory changed')
+    snapshots = {node: getNodeSnapshot(node, include_future=True) for node in nodes}
+    active = [node for node in nodes if 'FUTURE' not in stateTokens(snapshots[node])]
+    if active and set(getTopology(name)) != set(active):
+        raise SafetyCheckError('Active nodes do not match Slurm topology')
+    if retry and active:
+        raise SafetyCheckError('Cannot retry another AD after Slurm registration')
+    if any(not nodeIsQuiescent(snapshots[node]) for node in active):
+        raise SafetyCheckError('Failed cluster has busy or indeterminate nodes')
+    owned = []
+    try:
+        if active:
+            drainForDeletion(active, snapshots, 'autoscale-delete-' + uuid.uuid4().hex, owned)
+        if members() != nodes:
+            raise SafetyCheckError('Failed cluster membership changed')
+        for node in nodes:
+            snapshot = getNodeSnapshot(node, include_future=True)
+            if node in active:
+                if 'DRAIN' not in stateTokens(snapshot) or not nodeIsQuiescent(snapshot):
+                    raise SafetyCheckError('Failed cluster became busy: ' + node)
+            elif 'FUTURE' not in stateTokens(snapshot) or int(snapshot['CPUAlloc']):
+                raise SafetyCheckError('Node registered during cleanup: ' + node)
+        if active:
+            if set(getTopology(name)) != set(active):
+                raise SafetyCheckError('Failed cluster topology changed')
+            ensureNoJobs(active)
+    except Exception:
+        restoreDrains(owned)
+        raise
 
 
 def israckaware():
@@ -230,35 +315,66 @@ def getTopology(clusterName):
     return nodes
 
 
-def getJobs():
-    out = subprocess.Popen(
-        ['squeue', '-r', '-O', 'STATE,JOBID,FEATURE:100,NUMNODES,Partition,UserName,Dependency'],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    stdout, stderr = out.communicate()
-    return stdout.split("\n")[1:]
+def getJobs(job_id=None):
+    # Use a delimiter that is not a Slurm feature OR operator. %r is the
+    # reason code or description, %E the remaining dependency and %i preserves array IDs.
+    args = ['squeue', '--local', '--noheader', '--array',
+            '--states=PENDING', '--format=%T;%i;%f;%D;%P;%u;%E;%r']
+    if job_id is not None:
+        # Query the parent, then require an exact task/component ID below.
+        args.append('--jobs=' + re.split(r'[_+]', str(job_id))[0])
+    return runSlurm(args).splitlines()
+
+
+# squeue %r can return Slurm's state description instead of the short code.
+# Match the complete description before stripping comma-delimited node details.
+NODE_UNAVAILABLE_DESCRIPTION = (
+    'Nodes required for job are DOWN, DRAINED or reserved for jobs in higher priority partitions'
+)
+
+
+def creationRequests(lines, config, include_constraint=False):
+    requests = []
+    for line in lines:
+        fields = [value.strip() for value in line.split(';')]
+        if len(fields) != 8:
+            print('Skipping malformed squeue row: ' + repr(line))
+            continue
+        state, job, constraint, count, partition, user, dependency, reason = fields
+        if state != 'PENDING' or dependency.lower() not in ('', '(null)', 'null', 'none'):
+            continue
+        # FUTURE nodes can produce ReqNodeNotAvail. Priority is also normal
+        # for jobs behind the head of the queue during a cold start.
+        if reason == NODE_UNAVAILABLE_DESCRIPTION:
+            reason = 'ReqNodeNotAvail'
+        if reason.split(',', 1)[0] not in ('Resources', 'ReqNodeNotAvail', 'Priority'):
+            print('Skipping pending job {}: {}'.format(job, reason))
+            continue
+        queue = getQueue(config, partition)
+        if (not queue or not queue.get('instance_types') or not user or
+                not re.fullmatch(r'[0-9]+(?:_[0-9]+|\+[0-9]+)?', job) or
+                not re.fullmatch(r'[0-9]{1,10}', count) or int(count) < 1):
+            print('Skipping invalid or unmanaged job {} in {}'.format(job, partition))
+            continue
+        types = {item['name'] for item in queue['instance_types']}
+        instance = next((feature for feature in constraint.split('&') if feature in types),
+                        getDefaultsConfig(config, partition)['instance_type'])
+        request = [int(count), instance, partition, job, user]
+        if include_constraint:
+            request.append(constraint)
+        requests.append(request)
+    return requests
 
 
 def getClusters():
-    out = subprocess.Popen(['sinfo', '-hN', '-o', '\"%T %E %D %N\"'],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    stdout, stderr = out.communicate()
-    return stdout.split("\n")
+    return runSlurm(['sinfo', '-hN', '-o', '%N']).splitlines()
 
 
 def getNodeDetails(node):
-    out = subprocess.Popen(['sinfo', '-h', '-n', node, '-o', '"%f %R"'],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    stdout, stderr = out.communicate()
-    for pot_output in stdout.split("\n"):
-        if not "(null)" in pot_output and pot_output.strip() != '':
-            output = pot_output
-            if output[0] == '"':
-                output = output[1:]
-            if output[-1] == '"':
-                output = output[:-1]
-        else:
-            continue
-    return output
+    rows = runSlurm(['sinfo', '-h', '-n', node, '-o', '%f %R']).splitlines()
+    if len(rows) != 1 or len(rows[0].split()) != 2 or '(null)' in rows[0]:
+        raise SafetyCheckError('Ambiguous node information: ' + node)
+    return rows[0].strip()
 
 
 def getQueueConf(queue_file):
@@ -342,19 +458,26 @@ def parseClusterName(config, cluster_name):
     return None
 
 
-def isPermanent(config, queue_name, instance_type_name):
-    for partition in config:
-        if queue_name == partition["name"]:
-            for instance_type in partition["instance_types"]:
-                if instance_type_name == instance_type["name"]:
-                    return instance_type["permanent"]
-    return None
+def managedDynamicCluster(config, name, queue, instance):
+    identity = parseClusterName(config, name)
+    if not identity or identity[0] != queue:
+        return False
+    matches = [item for part in config if part['name'] == queue
+               for item in part['instance_types']
+               if item['name'] == instance or item['instance_keyword'] == identity[2]]
+    if (len(matches) != 1 or matches[0]['name'] != instance or
+            matches[0]['instance_keyword'] != identity[2] or
+            matches[0].get('permanent') is not False):
+        return False
+    try:
+        with open(os.path.join(clusters_path, name, 'cluster_options')) as options:
+            return options.read().split() == [instance, queue]
+    except (OSError, UnicodeError):
+        return False
 
 
 def getClusterName(node):
-    out = subprocess.Popen(['scontrol', 'show', 'topology', node],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    stdout, stderr = out.communicate()
+    stdout = runSlurm(['scontrol', '--local', 'show', 'topology', node])
     clusterName = None
     try:
         if len(stdout.split('\n')) > 2:
@@ -384,26 +507,10 @@ def getstatus_slurm():
     cluster_destroying = []
     used_index = {}
 
-    for line in getJobs():
-        if len(line.split()) > 3:
-            new_line = re.split(r"\s{1,}", line)
-            if new_line[0] == 'PENDING' and ('null' in new_line[6] or len(new_line[6]) == 0):
-                queue = new_line[4]
-                user = new_line[5]
-                features = new_line[2].split('&')
-                instanceType = None
-                possible_types = [inst_type["name"]
-                                  for inst_type in getQueue(config, queue)["instance_types"]]
-                default_config = getDefaultsConfig(config, queue)
-                if instanceType is None:
-                    instanceType = default_config["instance_type"]
-                    for feature in features:
-                        if feature in possible_types:
-                            instanceType = feature
-                            break
-                nodes = int(new_line[3])
-                jobID = int(new_line[1])
-                cluster_to_build.append([nodes, instanceType, queue, jobID, user])
+    try:
+        cluster_to_build = creationRequests(getJobs(), config, include_constraint=True)
+    except SafetyCheckError as error:
+        print('Skipping creation: {}'.format(error))
 
     for line in getClusters():
         if len(line.split()) == 0:
@@ -428,10 +535,16 @@ def getstatus_slurm():
                 node = node[:-1]
             if node.startswith('"'):
                 node = node[1:]
-            details = getNodeDetails(node).split(' ')
+            try:
+                details = getNodeDetails(node).split()
+                clustername = getClusterName(node)
+            except SafetyCheckError as error:
+                # Never scale out using a partial count, or delete a cluster
+                # based on an incomplete view of its members.
+                print('Skipping cycle: {}'.format(error))
+                return [], [], {}, [], [], {}, {}, {}
             features = details[0].split(',')
             queue = details[-1]
-            clustername = getClusterName(node)
             if clustername is None:
                 continue
             instanceType = features[-1]
@@ -444,7 +557,10 @@ def getstatus_slurm():
                 clusters_data[clustername] = {"nodes": [], "min_idle": None,
                                               "running": False, "queue": queue,
                                               "instance_type": instanceType}
-            clusters_data[clustername]["nodes"].append(node)
+            info = clusters_data[clustername]
+            if (queue, instanceType) != (info["queue"], info["instance_type"]):
+                info["running"] = True
+            info["nodes"].append(node)
             try:
                 snapshot = getNodeSnapshot(node)
                 node_idle = getIdleTime(node, snapshot)
@@ -475,8 +591,12 @@ def getstatus_slurm():
             used_index[queue][instanceType] = []
         used_index[queue][instanceType].append(clusterNumber)
         if os.path.isfile(os.path.join(clusters_path, clusterName, 'currently_building')):
-            with open(os.path.join(clusters_path, clusterName, 'currently_building'), 'r') as f:
-                parts = f.read().strip().split()
+            try:
+                parts = (Path(clusters_path) / clusterName / 'currently_building').read_text().split()
+            except FileNotFoundError:
+                # The worker finished after sinfo. Recount on the next tick.
+                cluster_to_build = []
+            else:
                 if len(parts) >= 3:
                     try:
                         nodes = int(parts[0])
@@ -497,19 +617,193 @@ def getstatus_slurm():
     for clustername, info in clusters_data.items():
         if clustername == "NOCLUSTERFOUND":
             continue
-        if info["running"]:
+        if info["running"] or info["min_idle"] is None:
             continue
-        if isPermanent(config, info["queue"], info["instance_type"]):
+        if not managedDynamicCluster(config, clustername, info["queue"], info["instance_type"]):
             continue
-        if info["min_idle"] is None:
+        if os.path.exists(os.path.join(clusters_path, clustername, '.autoscale-delete.json')):
             continue
         if info["min_idle"] >= idle_time:
-            cluster_to_destroy.append([clustername])
+            cluster_to_destroy.append([clustername, info["nodes"]])
         else:
             print(f"{clustername}[{','.join(info['nodes'])}] is too young to die : {int(info['min_idle'])} sec")
 
     nodes_to_destroy = {}
     return cluster_to_build, cluster_to_destroy, nodes_to_destroy, cluster_building, cluster_destroying, used_index, current_nodes, building_nodes
+
+
+def stillPending(request, config):
+    job = request[3]
+    try:
+        matches = [item for item in creationRequests(getJobs(job), config, len(request) > 5)
+                   if item[3] == job]
+    except SafetyCheckError as error:
+        print('Cannot recheck job {}: {}'.format(job, error))
+        return False
+    return matches == [request]
+
+
+def launchRequests(requests, config, used_index, current_nodes, building_nodes):
+    launched = set()
+    for request in requests:
+        nodes, instance, queue, job, user = request[:5]
+        limits = getQueueLimits(config, queue, instance)
+        indices = used_index.get(queue, {}).get(instance, [])
+        current = current_nodes.get(queue, {}).get(instance, 0)
+        building = building_nodes.get(queue, {}).get(instance, 0)
+        if (job in launched or len(indices) >= limits['max_cluster_count'] or
+                nodes > limits['max_cluster_size'] or
+                current + building + nodes > limits['max_number_nodes']):
+            print('Skipping duplicate or over-limit job {}'.format(job))
+            continue
+        occupied = set(indices)
+        index = next(i for i in range(1, len(occupied) + 2) if i not in occupied)
+        keyword = getJobConfig(config, queue, instance)['instance_keyword']
+        name = '{}-{}-{}'.format(queue, index, keyword)
+        if not stillPending(request, config):
+            print('Skipping changed or no longer pending job {}'.format(job))
+            continue
+        try:
+            subprocess.Popen([sys.executable, script_path + '/autoscaling_guard.py', 'run',
+                              str(nodes), name, instance, queue, str(job), ""],
+                             env=dict(os.environ, OCI_HPC_AUTOMATIC_CREATE='1'))
+        except OSError as error:
+            print('Cannot launch job {}: {}'.format(job, error))
+            continue
+        # Reserve only after successful dispatch, before the next request.
+        used_index.setdefault(queue, {}).setdefault(instance, []).append(index)
+        current_nodes.setdefault(queue, {})[instance] = current + nodes
+        launched.add(job)
+        time.sleep(5)
+
+
+def dynamicIdentity(folder, config):
+    options = folder / 'cluster_options'
+    if options.is_symlink():
+        raise SafetyCheckError('Invalid cluster options link')
+    instance, queue = options.read_text().split()
+    if not managedDynamicCluster(config, folder.name, queue, instance):
+        raise SafetyCheckError('Not a verified dynamic cluster')
+    return instance, queue
+
+
+def checkRecovery(action, name, arg, config):
+    import autoscaling_recovery as recovery
+    folder = Path.cwd()
+    instance, queue = dynamicIdentity(folder, config)
+    if action == '--resume-delete':
+        record = recovery.read_due(folder, arg)
+        if record is None:
+            raise SafetyCheckError('Retry not due')
+        nodes = record['nodes']
+        prefix = queue + '-' + parseClusterName(config, name)[2] + '-node-'
+        if (not isinstance(nodes, list) or len(set(nodes)) != len(nodes) or
+                any(not re.fullmatch(re.escape(prefix) + '[0-9]+', node) for node in nodes)):
+            raise SafetyCheckError('Invalid saved nodes')
+        if nodes:
+            fenceFailedBuild(name, len(nodes), config, saved_nodes=nodes)
+        elif interruptedNodes(folder, 0, config):
+            raise SafetyCheckError('Unexpected inventory')
+        recovery.reserve_retry(folder, record)
+        return
+    if action == '--begin-delete':
+        nodes = failedBuildNodes(name, None, config)
+        if nodes != arg.split(',') or set(getTopology(name)) != set(nodes):
+            raise SafetyCheckError('Inventory differs from drained nodes')
+        for node in nodes:
+            snapshot = getNodeSnapshot(node)
+            if 'DRAIN' not in stateTokens(snapshot) or not nodeMayBeDeleted(node, snapshot):
+                raise SafetyCheckError('Deletion fence lost: ' + node)
+        ensureNoJobs(nodes)
+    elif action == '--recover-build':
+        if recovery.text(folder / recovery.BUILD) != arg or arg != recovery.identity(folder)[0]:
+            raise SafetyCheckError('Stale build generation')
+        count, kind, partition = recovery.text(folder / 'currently_building').split()[:3]
+        if (kind, partition) != (instance, queue):
+            raise SafetyCheckError('Build marker mismatch')
+        nodes = interruptedNodes(folder, int(count), config)
+        if nodes:
+            # Active nodes are handed back to normal idle deletion by the scanner.
+            fenceFailedBuild(name, int(count), config, retry=True)
+    else:
+        nodes = interruptedNodes(folder, int(arg), config)
+    recovery.begin(folder, nodes)
+
+
+def interruptedNodes(folder, count, config):
+    if (folder / 'inventory').is_symlink():
+        raise SafetyCheckError('Invalid inventory link')
+    if (folder / 'inventory').exists():
+        return failedBuildNodes(folder.name, count, config, folder / 'inventory')
+    # The configure provisioner depends on local_file.inventory. Without
+    # inventory only allow the explicitly tracked pre-configuration phase.
+    if (folder / '.slurm-configure-started').exists() or not (folder / '.before-configure').is_file():
+        raise SafetyCheckError('Cannot prove pre-configuration failure')
+    topology = runSlurm(['scontrol', '--local', 'show', 'topology'])
+    switches = re.findall(r'(?:^|\s)SwitchName=(\S+)', topology)
+    if not switches or folder.name in switches:
+        raise SafetyCheckError('Missing topology or unexpected active switch')
+    return []
+
+
+def recoverWorkspaces(config):
+    # The scheduler lock serializes scans. The child reacquires the operation
+    # and resize locks and revalidates the generation before any cleanup.
+    import autoscaling_recovery as recovery
+    for folder in Path(clusters_path).iterdir():
+        if folder.is_symlink() or not folder.is_dir() or not parseClusterName(config, folder.name):
+            continue
+        journal = folder / recovery.JOURNAL
+        marker = folder / 'currently_building'
+        try:
+            if not journal.exists() and not marker.exists():
+                if (folder / 'currently_destroying').exists() and not (folder / recovery.LOCK).exists():
+                    print('Untracked destroy marker; inspect ' + folder.name)
+                continue
+            if not (folder / recovery.LOCK).is_file():
+                print('No operation lock; inspect ' + folder.name)
+                continue
+            with recovery.idle_workspace(folder):
+                instance, queue = dynamicIdentity(folder, config)
+                if journal.exists():
+                    record = recovery.read_due(folder)
+                    if record is None:
+                        continue
+                    mode, token = 'RETRY', record['token']
+                else:
+                    if (folder / 'currently_destroying').exists():
+                        raise SafetyCheckError('Conflicting operation markers')
+                    token = recovery.text(folder / recovery.BUILD)
+                    if token != recovery.identity(folder)[0]:
+                        raise SafetyCheckError('Build generation mismatch')
+                    count, kind, partition = recovery.text(marker).split()[:3]
+                    if (kind, partition) != (instance, queue):
+                        raise SafetyCheckError('Build marker mismatch')
+                    if ((folder / '.before-first-apply').exists() and not any(folder.glob('*tfstate*'))
+                            and not (folder / 'inventory').exists()):
+                        # No apply ever started. Preserve the files outside the
+                        # scheduler namespace instead of deleting evidence.
+                        folder.rename(folder.parent / ('.interrupted-' + uuid.uuid4().hex))
+                        continue
+                    recovery.state_identity(folder)
+                    nodes = interruptedNodes(folder, int(count), config)
+                    active = [node for node in nodes if 'FUTURE' not in stateTokens(
+                        getNodeSnapshot(node, include_future=True))]
+                    if active:
+                        if set(active) != set(nodes) or set(getTopology(folder.name)) != set(nodes):
+                            raise SafetyCheckError('Partial Slurm registration')
+                        # A completed or already used cluster is not a failed
+                        # create to force-delete. Restore normal idle handling.
+                        marker.unlink()
+                        print('Recovered registered build ' + folder.name)
+                        continue
+                    mode = 'ABANDONED'
+            subprocess.Popen([script_path + '/delete_cluster.sh', folder.name, mode, token])
+            print('Requested {} recovery for {}'.format(mode, folder.name))
+        except BlockingIOError:
+            continue
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, SafetyCheckError) as error:
+            print('Recovery deferred for {}: {}'.format(folder.name, error))
 
 
 def getAutoscaling():
@@ -525,20 +819,46 @@ def getAutoscaling():
 
 
 
+# Automatic cleanup runs under the resize lock. AD retries only inspect state.
+if len(sys.argv) > 1 and sys.argv[1] in (
+        '--fence-failed-build', '--check-ad-retry', '--begin-delete',
+        '--resume-delete', '--recover-build', '--record-failed-build'):
+    sys.path.insert(0, script_path)
+    clusters_path = os.path.dirname(os.getcwd())
+    try:
+        if os.path.basename(os.getcwd()) != sys.argv[2]:
+            raise SafetyCheckError('Unexpected cluster workspace')
+        config = getQueueConf(queues_conf_file)
+        if sys.argv[1] in ('--fence-failed-build', '--check-ad-retry'):
+            fenceFailedBuild(sys.argv[2], int(sys.argv[3]), config,
+                             retry=sys.argv[1] == '--check-ad-retry')
+        else:
+            checkRecovery(sys.argv[1], sys.argv[2], sys.argv[3], config)
+    except Exception as error:
+        sys.exit('Failed build cleanup deferred: {}'.format(error))
+    print('SLURM_CHECK_PASSED')
+    sys.exit(0)
+
 autoscaling = getAutoscaling()
 
 if autoscaling == "true":
-    if os.path.isfile(lockfile):
-        print("Lockfile " + lockfile + " is present, exiting")
-        exit()
-    open(lockfile, 'w').close()
+    # Keep the inode stable across releases. Closing the descriptor releases
+    # the lock even on process death. The optional resize cron shares it.
+    scheduler_lock = open(lockfile, 'a+')
+    try:
+        fcntl.flock(scheduler_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        scheduler_lock.close()
+        print("Autoscaling is already running")
+        sys.exit(0)
     try:
         path = os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[0])))
         clusters_path = os.path.join(path, 'clusters')
         config = getQueueConf(queues_conf_file)
+        sys.path.insert(0, script_path)
+        recoverWorkspaces(config)
         cluster_to_build, cluster_to_destroy, nodes_to_destroy, cluster_building, cluster_destroying, used_index, current_nodes, building_nodes = getstatus_slurm()
         print(time.strftime("%Y-%m-%d %H:%M:%S"))
-        sys.path.insert(0, script_path)
         from autoscaling_guard import scheduler_creation_requests
         cluster_to_build = scheduler_creation_requests(cluster_to_build)
         if cluster_to_build:
@@ -555,64 +875,13 @@ if autoscaling == "true":
                     cluster_to_build.remove(j)
                     break
         for cluster in cluster_to_destroy:
-            cluster_name = cluster[0]
-            if deleteClusterSafely(cluster_name):
+            if deleteClusterSafely(*cluster):
                 time.sleep(5)
-        for index, cluster in enumerate(cluster_to_build):
-            nodes = cluster[0]
-            instance_type = cluster[1]
-            queue = cluster[2]
-            jobID = str(cluster[3])
-            user = str(cluster[4])
-            jobconfig = getJobConfig(config, queue, instance_type)
-            limits = getQueueLimits(config, queue, instance_type)
-            try:
-                clusterCount = len(used_index[queue][instance_type])
-            except:
-                clusterCount = 0
-            if clusterCount >= limits["max_cluster_count"]:
-                print("This would go over the number of running clusters, you have reached the max number of clusters")
-                continue
-            nextIndex = None
-            if clusterCount == 0:
-                if queue in used_index:
-                    used_index[queue][instance_type] = [1]
-                else:
-                    used_index[queue] = {instance_type: [1]}
-                nextIndex = 1
-            else:
-                for i in range(1, 10000):
-                    if i not in used_index[queue][instance_type]:
-                        nextIndex = i
-                        used_index[queue][instance_type].append(i)
-                        break
-            clusterName = queue + '-' + str(nextIndex) + '-' + \
-                jobconfig["instance_keyword"]
-            if queue not in current_nodes:
-                current_nodes[queue] = {instance_type: 0}
-            else:
-                if instance_type not in current_nodes[queue]:
-                    current_nodes[queue][instance_type] = 0
-            if queue not in building_nodes:
-                building_nodes[queue] = {instance_type: 0}
-            else:
-                if instance_type not in building_nodes[queue]:
-                    building_nodes[queue][instance_type] = 0
-            if nodes > limits["max_cluster_size"]:
-                print("Cluster " + clusterName +
-                      " won't be created, it would go over the total number of nodes per cluster limit")
-            elif current_nodes[queue][instance_type] + building_nodes[queue][instance_type] + nodes > limits["max_number_nodes"]:
-                print("Cluster " + clusterName +
-                      " won't be created, it would go over the total number of nodes limit")
-            else:
-                current_nodes[queue][instance_type] += nodes
-                clusterCount += 1
-                subprocess.Popen([sys.executable, script_path + '/autoscaling_guard.py', 'run', str(nodes),
-                                 clusterName, instance_type, queue, jobID, ""])
-                time.sleep(5)
+        launchRequests(cluster_to_build, config, used_index, current_nodes, building_nodes)
     except Exception:
         traceback.print_exc()
-    os.remove(lockfile)
+    finally:
+        scheduler_lock.close()
 else:
     print("Autoscaling is false")
     exit()
