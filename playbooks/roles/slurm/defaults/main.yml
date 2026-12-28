@@ -10,6 +10,8 @@ munge_gid: 1500
 munge_uid: 1500
 rack_aware_playbook_suffix: "{% if rack_aware|bool %}-rack-aware{% endif%}"
 slurm_version: "23.02.5-1"
+slurm_ol9_rpm_par_url: "{{ lookup('ansible.builtin.env', 'SLURM_OL9_RPM_PAR_URL') }}"
+slurm_ol9_rpm_prefix: "slurm/ol9/"
 slurm_deb_distribution_version: "{{ ansible_distribution_version }}"
 slurm_deb_package: "slurm-{{ slurm_version }}_{{ slurm_deb_distribution_version }}_amd64.deb"
 slurm_job_notifications_enabled: false

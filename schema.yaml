@@ -75,6 +75,7 @@ variableGroups:
   - ${controller_boot_volume_size}
   - ${controller_boot_volume_backup}
   - ${controller_object_storage_par}
+  - ${slurm_ol9_rpm_par_url}
   visible:
     eq:
     - ${ui_mode}
@@ -1508,11 +1509,12 @@ variables:
   cluster_os:
     type: enum
     title: OS
-    description: SIMPLE モードで controller と compute node に使用する OS を選択します。Ubuntu 24.04 では必要パッケージがインストール済みの Custom Image を常に使用します。
+    description: SIMPLE モードで使用する OS を選択します。Oracle Linux 9 を選択した場合は計算ノードに適用します。Ubuntu 24.04 では必要パッケージがインストール済みの Custom Image を常に使用します。
     required: true
     default: Oracle Linux 8
     enum:
     - Oracle Linux 8
+    - Oracle Linux 9
     - Ubuntu 24.04
     visible:
       eq:
@@ -1521,16 +1523,20 @@ variables:
   use_preinstalled_compute_image:
     type: boolean
     title: 必要パッケージがインストール済みの Compute Image を使用
-    description: チェックすると Object Storage URI から Custom Image を登録して controller と compute node に使用します。チェックしない場合、Oracle Linux 8 では Marketplace Image を使用します。Ubuntu 24.04 は Marketplace Image がないため controller と compute node に常に Custom Image を使用します。
+    description: チェックすると Object Storage から Custom Image を登録します。Oracle Linux 8 は controller と compute node に、Oracle Linux 9 は compute node に使用します。チェックしない場合、Oracle Linux 8 は Marketplace Image、Oracle Linux 9 の compute node は Oracle Linux 9 の Platform Image を使用します。
     default: true
     visible:
       and:
       - eq:
         - ${ui_mode}
         - SIMPLE
-      - eq:
-        - ${cluster_os}
-        - Oracle Linux 8
+      - or:
+        - eq:
+          - ${cluster_os}
+          - Oracle Linux 8
+        - eq:
+          - ${cluster_os}
+          - Oracle Linux 9
   import_gpcpu_image_from_object_storage:
     type: boolean
     title: GPGPU用イメージのインポート
@@ -1896,6 +1902,12 @@ variables:
     title: SLURM をインストール
     default: true
     description: Autoscaling に必要です
+  slurm_ol9_rpm_par_url:
+    type: password
+    title: Oracle Linux 9 用 Slurm RPM の読み取り PAR
+    description: 初回デプロイで slurm/ol9/ 配下の RPM を共有ストレージに配置する場合に、/o/ までの PAR URL を指定します。
+    sensitive: true
+    required: false
   cost_tags_enabled:
     type: boolean
     title: 利用者別の課金タグを有効化

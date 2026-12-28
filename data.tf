@@ -67,6 +67,22 @@ data "oci_core_images" "linux" {
   }
 }
 
+data "oci_core_images" "ol9_compute" {
+  count                    = local.simple_ol9_platform_image ? 1 : 0
+  compartment_id           = var.targetCompartment
+  operating_system         = "Oracle Linux"
+  operating_system_version = "9"
+  shape                    = local.shape
+  sort_by                  = "TIMECREATED"
+  sort_order               = "DESC"
+
+  filter {
+    name   = "display_name"
+    values = ["^Oracle-Linux-9[.][0-9]+-(aarch64-)?[0-9.]+-[0-9]+$"]
+    regex  = true
+  }
+}
+
 data "oci_core_shapes" "available_shapes" {
   # Keep this regional: availability_domain would incorrectly exclude shapes offered in other ADs.
   compartment_id = var.targetCompartment
