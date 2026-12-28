@@ -108,7 +108,14 @@ def created_resources(config, mode, cluster, started):
     for resource in resources:
         if resource.get("display-name") != cluster:
             continue
-        generation = (resource.get("freeform-tags") or {}).get("oci_hpc_pool_generation")
+        tags = resource.get("freeform-tags") or {}
+        generation = tags.get("oci_hpc_pool_generation")
+        owner = tags.get("oci_hpc_autoscaling_deployment")
+        if mode == "pool" and owner and owner != config.get("deployment_id"):
+            # A matching random generation can identify a pool in old workspaces
+            # without a deployment ID. Never override an explicit conflict.
+            if config.get("deployment_id") or not generation or generation != config.get("_generation"):
+                continue
         if generation and config.get("_generation") and generation != config["_generation"]:
             continue
         created = parse_time(resource.get("time-created"))
@@ -121,11 +128,11 @@ def parse_time(value):
     if not isinstance(value, str):
         return None
     try:
-        normalized = re.sub(r"\.\d+", "", value.replace("Z", "+00:00"))
-        if normalized.endswith("+00:00"):
-            normalized = normalized[:-6]
-        return datetime.datetime.strptime(normalized[:19], "%Y-%m-%dT%H:%M:%S").replace(
-            tzinfo=datetime.timezone.utc).timestamp()
+        # Python 3.6 %z accepts +HHMM, but not +HH:MM or Z.
+        normalized = re.sub(r"([+-]\d{2}):(\d{2})$", r"\1\2", value.replace("Z", "+0000"))
+        normalized = re.sub(r"(\.\d{6})\d+", r"\1", normalized)
+        fmt = "%Y-%m-%dT%H:%M:%S" + (".%f" if "." in normalized else "") + "%z"
+        return datetime.datetime.strptime(normalized, fmt).timestamp()
     except ValueError:
         return None
 
@@ -141,6 +148,12 @@ def work_request_details(config, workspace, mode, cluster, started):
     resources = [(kind, resource_id) for kind, resource_id in state_resources(workspace)
                  if kind in allowed]
     marker = workspace / ".pool-generation"
+    variables = workspace / "variables.tf"
+    if mode == "pool" and variables.is_file():
+        owners = re.findall(r'variable\s+"slurm_notification_deployment_id"\s*\{\s*default\s*=\s*"([^"]+)"',
+                            variables.read_text())
+        if len(owners) == 1:
+            config["deployment_id"] = owners[0]
     if mode == "pool" and marker.is_file():
         config["_generation"] = marker.read_text().strip()
     discovered = [] if mode == "pool" and resources else created_resources(config, mode, cluster, started)

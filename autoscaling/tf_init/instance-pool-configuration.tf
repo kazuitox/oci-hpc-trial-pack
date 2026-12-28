@@ -1,4 +1,10 @@
 locals {
+  pool_volume_config = tobool(var.use_local_block_volume) ? jsonencode({
+    size  = tonumber(var.local_block_volume_size)
+    vpus  = tonumber(split(".", var.local_block_volume_performance)[0])
+    mount = var.local_block_volume_mount_point
+  }) : ""
+
   pool_ownership = fileexists(".pool-generation") ? {
     "oci_hpc_autoscaling_deployment" = var.slurm_notification_deployment_id
     "oci_hpc_pool_generation"        = trimspace(file(".pool-generation"))
@@ -51,15 +57,17 @@ resource "oci_core_instance_configuration" "instance_pool_configuration" {
       }
       display_name = local.cluster_name
       defined_tags = local.user_cost_tags
-      freeform_tags = {
-        "cluster_name"                     = local.cluster_name
-        "parent_cluster"                   = local.cluster_name
-        "oci_hpc_autoscaling_deployment"   = var.slurm_notification_deployment_id
-        "oci_hpc_local_block_volume"       = tostring(tobool(var.use_local_block_volume))
-        "oci_hpc_local_block_volume_size"  = tostring(tonumber(var.local_block_volume_size))
-        "oci_hpc_local_block_volume_vpus"  = tostring(tonumber(split(".", var.local_block_volume_performance)[0]))
-        "oci_hpc_local_block_volume_mount" = var.local_block_volume_mount_point
-      }
+      # Pool generation and three OCI keys bring the total to 6 or 7.
+      # No volume key means disabled.
+      freeform_tags = merge(
+        {
+          "parent_cluster"                 = local.cluster_name
+          "oci_hpc_autoscaling_deployment" = var.slurm_notification_deployment_id
+        },
+        local.pool_volume_config != "" ? {
+          "oci_hpc_local_block_volume_config" = local.pool_volume_config
+        } : {}
+      )
       metadata = {
         # TODO: add user key to the authorized_keys
         ssh_authorized_keys = file("/home/${var.controller_username}/.ssh/id_rsa.pub")
@@ -139,6 +147,11 @@ resource "oci_core_instance_configuration" "instance_pool_configuration" {
   lifecycle {
     # A configuration still referenced by a pool cannot be deleted.
     create_before_destroy = true
+
+    precondition {
+      condition     = length(local.pool_volume_config) <= 256
+      error_message = "Local Block Volume configuration exceeds the 256-character OCI tag limit."
+    }
 
     precondition {
       condition     = local.instance_pool_vm_hyperthreading_valid

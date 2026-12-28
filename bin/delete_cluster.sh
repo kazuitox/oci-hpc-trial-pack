@@ -30,6 +30,17 @@ is_autoscaling_compute_deployment()
     && grep -Eq '^[[:space:]]*cluster_network[[:space:]]*=[[:space:]]*(true|false)[[:space:]]*$' "$inventory_file"
 }
 
+# The journal is revalidated under the operation lock on every attempt.
+pool_gate() {
+  local answer
+  answer=$(python3 "$gate" "$1" "$2" "$3") || return 1
+  if [[ "$1" == --pool-cleanup && "$answer" == CONTROLLER_ONLY ]]; then
+    controller_only=true
+  else
+    [[ "$answer" == SLURM_CHECK_PASSED ]]
+  fi
+}
+
 cd "$autoscaling_folder/clusters/$1" || exit 1
 # The failed-create caller already holds this same open file description.
 if [[ -z "${OCI_HPC_FAILED_BUILD_COUNT:-}" || ! /proc/$$/fd/8 -ef .autoscale-operation.lock ]]; then
@@ -99,11 +110,26 @@ else
     source $monitoring_folder/env
     mysql -u $ENV_MYSQL_USER -p$ENV_MYSQL_PASS -e "use $ENV_MYSQL_DATABASE_NAME; UPDATE cluster_log.clusters SET started_deletion='$start_timestamp',state='deleting',deletion_tries=deletion_tries+1 WHERE id='$cluster_id'" >> $logs_folder/delete_${cluster_id}.log 2>&1
   fi
-  if [ -f inventory ] 
+  controller_only=false
+  guard_pool=false
+  if [[ "$2" == AUTO || "$2" == RETRY ]] && [[ -e .pool-generation || -e .pool-ready || -e .pool-job || -e .pool-replacement.json ]]; then
+    guard_pool=true
+    pool_gate --pool-cleanup "$1" "$2" || exit 1
+  fi
+  if [ -f inventory ]
   then
     echo `date -u '+%Y%m%d%H%M'` >> $logs_folder/delete_${cluster_id}.log 2>&1
-    OCI_HPC_ALLOW_DURING_DESTROY=1 $folder/cleanup.sh $1 >> $logs_folder/delete_${cluster_id}.log 2>&1
-    status_initial_deletion=$?
+    if "$controller_only"; then
+      echo "INSTANCE_REPLACED $1: skipping Compute SSH, controller cleanup only"
+      # The second play removes the cluster hosts block, including delegated
+      # login/backup updates. Never run the first play on stale addresses.
+      ANSIBLE_HOST_KEY_CHECKING=False timeout 2m ansible-playbook "$folder/../playbooks/destroy.yml" \
+        -i "$PWD/inventory" --limit controller -e "force=no" >> "$logs_folder/delete_${cluster_id}.log" 2>&1 || exit 1
+      status_initial_deletion=0
+    else
+      OCI_HPC_ALLOW_DURING_DESTROY=1 $folder/cleanup.sh $1 >> $logs_folder/delete_${cluster_id}.log 2>&1
+      status_initial_deletion=$?
+    fi
   else
     echo "The inventory file was never created, terraform failed before that step" >> $logs_folder/delete_${cluster_id}.log 2>&1
     status_initial_deletion=0
@@ -113,6 +139,15 @@ else
     echo `date -u '+%Y%m%d%H%M'` >> $logs_folder/delete_${cluster_id}.log 2>&1
     OCI_HPC_ALLOW_DURING_DESTROY=1 $folder/cleanup.sh $1 FORCE >> $logs_folder/delete_${cluster_id}.log 2>&1
     status_initial_deletion=$?
+  fi
+  # Validate controller state before Terraform frees addresses or removes
+  # inventory. On failure keep the journal and workspace for bounded retry.
+  if [[ -f inventory && ( "$2" == AUTO || "$2" == RETRY ) ]]; then
+    if ! verdict=$(python3 "$gate" --finish-slurm "$1" "$2" 2>> "$logs_folder/delete_${cluster_id}.log") ||
+       [[ "$verdict" != SLURM_CHECK_PASSED ]]; then
+      echo "Slurm cleanup unverified for $1; retaining workspace before destroy" >&2
+      exit 1
+    fi
   fi
   if [ -f inventory ]
   then
@@ -138,6 +173,7 @@ else
   fi
   i=0
   echo `date -u '+%Y%m%d%H%M'` >> $logs_folder/delete_${cluster_id}.log 2>&1
+  if "$guard_pool"; then pool_gate --before-destroy "$1" "$2" || exit 1; fi
   terraform destroy -auto-approve -parallelism 1 >> $logs_folder/delete_${cluster_id}.log 2>&1
   status_terraform_deletion=$?
   while [ $i -lt 5 ] && [ $status_terraform_deletion -ne 0 ]
@@ -164,6 +200,7 @@ else
     fi
     echo `date -u '+%Y%m%d%H%M'` >> $logs_folder/delete_${cluster_id}.log 2>&1
     terraform init >> $logs_folder/delete_${cluster_id}.log 2>&1
+    if "$guard_pool"; then pool_gate --before-destroy "$1" "$2" || exit 1; fi
     terraform destroy -auto-approve >> $logs_folder/delete_${cluster_id}.log 2>&1
     status_terraform_deletion=$?
     ((i++))
@@ -209,14 +246,16 @@ else
       mysql -u $ENV_MYSQL_USER -p$ENV_MYSQL_PASS -e "use $ENV_MYSQL_DATABASE_NAME; UPDATE cluster_log.clusters SET deleted='$end_timestamp',state='deleted',deletion_time=SEC_TO_TIME($runtime),deletion_log='$logs_folder/delete_${cluster_id}.log',deletion_tries=deletion_tries+1 WHERE id='$cluster_id'" >> $logs_folder/delete_${cluster_id}.log 2>&1
       mysql -u $ENV_MYSQL_USER -p$ENV_MYSQL_PASS -e "use $ENV_MYSQL_DATABASE_NAME; UPDATE cluster_log.nodes SET started_deletion='$start_timestamp',deleted='$end_timestamp',state='deleted' WHERE cluster_id='$cluster_id'" >> $logs_folder/delete_${cluster_id}.log 2>&1
     fi
-    nodes=`scontrol show topology $1 2>&1 | grep Nodes | awk '{print $NF}' | sed "s/Nodes=//"`
-    if [[ `echo $nodes | wc -w` > 0 ]]
-    then
-        for node in `scontrol show hostname $nodes 2>&1`
-        do
-            echo "Cleaning up node " $node
-            /opt/oci-hpc/bin/resize.sh remove_unreachable --nodes $node --quiet
-        done
+    if [[ "$2" != AUTO && "$2" != RETRY ]]; then
+      nodes=`scontrol show topology $1 2>&1 | grep Nodes | awk '{print $NF}' | sed "s/Nodes=//"`
+      if [[ `echo $nodes | wc -w` > 0 ]]
+      then
+          for node in `scontrol show hostname $nodes 2>&1`
+          do
+              echo "Cleaning up node " $node
+              /opt/oci-hpc/bin/resize.sh remove_unreachable --nodes $node --quiet
+          done
+      fi
     fi
     cd
     rm -rf $autoscaling_folder/clusters/$1 | tee -a $logs_folder/delete_${cluster_id}.log 2>&1

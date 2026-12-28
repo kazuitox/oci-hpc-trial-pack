@@ -1,4 +1,5 @@
 import ipaddress
+import json
 import os
 import sys
 import tempfile
@@ -103,6 +104,7 @@ class ComputeClusterLaunchCostTagTests(unittest.TestCase):
                     "cluster_name": "test-cluster",
                     "parent_cluster": "test-cluster",
                     "customer": "research",
+                    "oci_hpc_local_block_volume_config": '{"size":100,"vpus":10,"mount":"/old"}',
                 }
                 source_defined_tags = {
                     "hpc-cost": {"User": "alice", "Project": "research", "user": "keep"},
@@ -117,6 +119,7 @@ class ComputeClusterLaunchCostTagTests(unittest.TestCase):
                     "other": {"User": "keep", "CostCenter": 123},
                 })
                 self.assertNotIn("user", details.freeform_tags)
+                self.assertNotIn("oci_hpc_local_block_volume_config", details.freeform_tags)
                 self.assertEqual(details.freeform_tags["customer"], "research")
                 self.assertEqual(details.freeform_tags["cluster_name"], "test-cluster")
                 self.assertEqual(details.freeform_tags["parent_cluster"], "test-cluster")
@@ -241,6 +244,69 @@ class LocalBlockVolumeAttachmentTests(unittest.TestCase):
             expected_cluster_name="test-cluster",
             instance=self.instance,
         )
+
+    def test_compact_volume_config_and_matching_legacy_tags(self):
+        read = self.namespace["get_instance_local_block_volume_config"]
+        legacy = self.instance.freeform_tags.copy()
+        for vpus in (0, 10, 20):
+            self.instance.freeform_tags = {
+                "parent_cluster": "test-cluster",
+                "oci_hpc_local_block_volume_config": json.dumps(
+                    {"size": 100, "mount": "/scratch", "vpus": vpus}),
+            }
+            self.assertEqual(read(self.instance, {}, "test-cluster"),
+                             dict(self.expected_config, vpus_per_gb=vpus))
+        self.instance.freeform_tags["oci_hpc_local_block_volume_config"] = (
+            '{"size":100,"mount":"/scratch","vpus":10}')
+        self.configure_clients(self.make_attachment())
+        self.namespace.update(inventory_dict={}, cluster_name="test-cluster")
+        attachment = self.namespace["get_exclusive_managed_local_block_volume_attachment"](
+            self.instance.compartment_id, self.instance.id)
+        self.assertEqual(attachment.volume_id, "ocid1.volume.test")
+        self.instance.freeform_tags.update(legacy)
+        self.assertEqual(read(self.instance, {}, "test-cluster"), self.expected_config)
+        for key, value in [("oci_hpc_local_block_volume", "false"),
+                           ("oci_hpc_local_block_volume_size", "200"),
+                           ("oci_hpc_local_block_volume_mount", "/different"),
+                           ("oci_hpc_local_block_volume_vpus", "0")]:
+            with self.subTest(key=key), mock.patch.dict(self.instance.freeform_tags, {key: value}):
+                with self.assertRaises(RuntimeError):
+                    read(self.instance, {}, "test-cluster")
+
+    def test_invalid_compact_volume_cannot_authorize_cleanup(self):
+        key = "oci_hpc_local_block_volume_config"
+        valid = '{"size":100,"vpus":10,"mount":"/scratch"}'
+        self.configure_clients(self.make_attachment())
+        self.namespace.update(inventory_dict={}, cluster_name="test-cluster")
+        for value in (None, "", "{", "null", "[]", "{}", valid + " " * 256,
+                      valid.replace("100", "49"), valid.replace("100", "100.0"),
+                      valid.replace("100", '"100"'), valid.replace(":10,", ":false,"),
+                      valid.replace(":10,", ":30,"), valid.replace("/scratch", "/home"),
+                      valid.replace("/scratch", "/a/../b"), valid.replace('"/scratch"', 'null'),
+                      valid.replace("{", '{"size":101,'), valid.replace("{", '{"other":1,')):
+            with self.subTest(value=value):
+                self.instance.freeform_tags = {"parent_cluster": "test-cluster", key: value}
+                with self.assertRaises(RuntimeError):
+                    self.namespace["get_exclusive_managed_local_block_volume_attachment"](
+                        self.instance.compartment_id, self.instance.id)
+        for extra in ({"parent_cluster": "other"}, {"oci_hpc_local_block_volume_size": "100"}):
+            self.instance.freeform_tags = dict({"parent_cluster": "test-cluster", key: valid}, **extra)
+            with self.assertRaises(RuntimeError):
+                self.namespace["get_instance_local_block_volume_config"](self.instance, {}, "test-cluster")
+
+    def test_pool_without_volume_tags_and_legacy_disabled_tags(self):
+        read = self.namespace["get_instance_local_block_volume_config"]
+        self.instance.freeform_tags = {
+            "parent_cluster": "test-cluster",
+            "oci_hpc_autoscaling_deployment": "deployment",
+            "oci_hpc_pool_generation": "generation",
+        }
+        self.assertEqual(read(self.instance, {}, "test-cluster"), {"enabled": False})
+        self.instance.freeform_tags["oci_hpc_local_block_volume"] = "false"
+        self.assertEqual(read(self.instance, {}, "test-cluster"), {"enabled": False})
+        self.instance.freeform_tags["oci_hpc_local_block_volume"] = "true"
+        with self.assertRaisesRegex(RuntimeError, "missing local Block Volume tags"):
+            read(self.instance, {}, "test-cluster")
 
     def test_cluster_scoped_attachment_accepts_false_none_and_missing_launch_marker(self):
         attachments = [

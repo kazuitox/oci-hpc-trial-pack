@@ -12,6 +12,8 @@ import time
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
+
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("autoscaling_guard", ROOT / "bin/autoscaling_guard.py")
 guard = importlib.util.module_from_spec(SPEC)
@@ -422,7 +424,8 @@ class AutoscalingGuardTests(unittest.TestCase):
                 mock.patch.object(module.sys, 'path', list(sys.path)), \
                 mock.patch.object(module.sys, 'argv', [str(path)]), \
                 mock.patch.object(module, 'getAutoscaling', return_value='true'), \
-                mock.patch.object(module, 'getQueueConf', return_value=[]), \
+                mock.patch.object(module, 'getQueueConf', return_value=[
+                    dict(name='compute', instance_types=[dict(name='hpc-default', permanent=False)])]), \
                 mock.patch.object(module, 'getstatus_slurm', return_value=(
                     [[1, 'hpc-default', 'compute', 1, 'opc']], [['idle-cluster']],
                     {}, [], [], {}, {}, {})), \

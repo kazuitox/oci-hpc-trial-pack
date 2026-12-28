@@ -17,6 +17,8 @@ queues_conf_file = "/opt/oci-hpc/conf/queues.conf"
 idle_time=600 #seconds
 
 script_path='/opt/oci-hpc/bin'
+sys.path.insert(0, script_path)
+from autoscaling_requests import creationRequests, dynamic_type
 
 def israckaware():
     rackware=False
@@ -39,12 +41,40 @@ def getTopology(clusterName):
             print(stdout2.strip().split())
             return stdout2.strip().split()
     return []
-# Get the list of Jobs in all states
-def getJobs():
-    # changing the position of Dependency as it is giving blank instead of null. to handle that, putting it at the end.
-    out = subprocess.Popen(['squeue','-r','-O','STATE,JOBID,FEATURE:100,NUMNODES,Partition,UserName,Dependency'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    stdout,stderr = out.communicate()
-    return stdout.split("\n")[1:]
+class SafetyCheckError(Exception):
+    pass
+
+
+def runSlurm(args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith('SQUEUE_')}
+    env['LC_ALL'] = 'C'
+    try:
+        return subprocess.check_output(args, universal_newlines=True, timeout=20, env=env)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SafetyCheckError(str(error))
+
+
+def getJobs(job_id=None):
+    # Use a delimiter that is not a Slurm feature OR operator. %r is the
+    # reason code or description, %E the remaining dependency and %i preserves array IDs.
+    args = ['squeue', '--local', '--noheader', '--array',
+            '--states=PENDING', '--format=%T;%i;%f;%D;%P;%u;%E;%r']
+    if job_id is not None:
+        # Query the parent, then require an exact task/component ID below.
+        args.append('--jobs=' + re.split(r'[_+]', str(job_id))[0])
+    return runSlurm(args).splitlines()
+
+
+def stillPending(request, config):
+    job = request[3]
+    try:
+        matches = [item for item in creationRequests(getJobs(job), config, len(request) > 5)
+                   if item[3] == job]
+    except SafetyCheckError as error:
+        print('Cannot recheck job {}: {}'.format(job, error))
+        return False
+    return matches == [request]
+
 
 def getClusters():
     out = subprocess.Popen(['sinfo','-hN','-o','\"%T %E %D %N\"'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
@@ -216,31 +246,12 @@ def getClusterName(node):
     return clusterName
 
 def getstatus_slurm():
-    cluster_to_build=[]
-
-    # Get cluster to build
-    # squeue -O STATE,JOBID,FEATURE:100,NUMNODES,Partition,UserName,Dependency
-    for line in getJobs():
-        if len(line.split())>3:
-            new_line=re.split(r"\s{1,}", line)
-            if new_line[0] == 'PENDING' and ('null' in new_line[6] or len(new_line[6])==0):
-                queue = new_line[4]
-                user = new_line[5]
-                features=new_line[2].split('&')
-                instanceType= None
-                possible_types=[inst_type["name"] for inst_type in getQueue(config,queue)["instance_types"]]
-                default_config=getDefaultsConfig(config,queue)
-                if instanceType is None:
-                    instanceType = default_config["instance_type"]
-                    for feature in features:
-                        if feature in possible_types:
-                            instanceType=feature
-                            break
-
-                nodes=int(new_line[3])
-                jobID=int(new_line[1])
-                cluster_to_build.append([nodes,instanceType,queue,jobID,user])
-
+    try:
+        cluster_to_build = creationRequests(getJobs(), config, include_constraint=True)
+    except SafetyCheckError as error:
+        print('Skipping creation: {}'.format(error))
+        cluster_to_build = []
+    registered = {}
     cluster_to_destroy=[]
     current_nodes={}
     building_nodes={}
@@ -279,6 +290,7 @@ def getstatus_slurm():
             if clustername is None:
                 continue
             instanceType=features[-1]
+            registered.setdefault((clustername, queue, instanceType), set()).add(node)
             if queue in current_nodes.keys():
                 if instanceType in current_nodes[queue].keys():
                     current_nodes[queue][instanceType]+=1
@@ -344,13 +356,10 @@ def getstatus_slurm():
                 queue = line.split()[2]
             try:
                 cluster_building.append([int(nodes),instance_type,queue])
-                if queue in building_nodes.keys():
-                    if instance_type in building_nodes[queue].keys():
-                        building_nodes[queue][instance_type]+=int(nodes)
-                    else:
-                        building_nodes[queue][instance_type]=int(nodes)
-                else:
-                    building_nodes[queue]={instance_type:int(nodes)}
+                key = (clusterName, queue, instance_type)
+                remaining = max(0, int(nodes) - len(registered.get(key, ())))
+                counts = building_nodes.setdefault(queue, {})
+                counts[instance_type] = counts.get(instance_type, 0) + remaining
             except ValueError:
                 print ('The cluster '+ clusterName + ' does not have a valid entry for \"currently_building\"')
                 print ('Ignoring')
@@ -437,6 +446,8 @@ if autoscaling == "true":
             queue=cluster[2]
             jobID=str(cluster[3])
             user=str(cluster[4])
+            if not dynamic_type(config, queue, instance_type) or not stillPending(cluster, config):
+                continue
             jobconfig=getJobConfig(config,queue,instance_type)
             limits=getQueueLimits(config,queue,instance_type)
             try:

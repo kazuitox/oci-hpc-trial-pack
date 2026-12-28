@@ -19,6 +19,26 @@ SPEC.loader.exec_module(notify)
 
 
 class AutoscalingFailureNotificationTests(unittest.TestCase):
+    def test_oci_time_offsets_and_fractional_seconds(self):
+        for value in ('2026-01-01T00:00:00Z', '2025-12-31T16:00:00-08:00',
+                      '2026-01-01T09:00:00+0900', '2026-01-01T05:30:00+05:30'):
+            self.assertEqual(notify.parse_time(value), 1767225600)
+        self.assertEqual(notify.parse_time('2026-01-01T00:00:00.5000000Z'), 1767225600.5)
+        self.assertIsNone(notify.parse_time('2026-01-01T00:00:00-INVALID'))
+
+    def test_no_state_discovery_rejects_foreign_deployment(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            (folder / 'variables.tf').write_text('variable "slurm_notification_deployment_id" {default = "own"}')
+            (folder / '.pool-generation').write_text('a' * 32)
+            for owner in ('other', 'own'):
+                row = {'id': 'ocid1.pool', 'time-created': '2026-01-01T00:00:00Z',
+                       'display-name': 'cluster', 'freeform-tags': {
+                           'oci_hpc_autoscaling_deployment': owner, 'oci_hpc_pool_generation': 'a' * 32}}
+                with mock.patch.object(notify, 'oci_json', side_effect=[[row], []]) as lookup:
+                    notify.work_request_details(dict(compartment_id='test'), folder, 'pool', 'cluster', 1767225600)
+                    self.assertEqual(lookup.call_count, 1 if owner == 'other' else 2)
+
     def test_home_region_discovery_includes_failure_notifications_alone(self):
         local = (ROOT / "locals.tf").read_text(encoding="utf-8")
         expression = re.search(r"(?m)^\s*needs_home_region\s*=\s*(.+)$", local).group(1)

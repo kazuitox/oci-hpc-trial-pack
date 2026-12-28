@@ -16,7 +16,7 @@ resource "oci_identity_policy" "autoscaling_instance_monitor" {
 resource "null_resource" "autoscaling_instance_monitor_deploy" {
   triggers = {
     controller_id = oci_core_instance.controller.id
-    helper_hash   = sha256(join("", [filesha256("${path.module}/bin/autoscaling_instance_monitor.py"), filesha256("${path.module}/autoscaling/tf_init/instance-pool-configuration.tf"), filesha256("${path.module}/autoscaling/tf_init/cluster-network-configuration.tf"), filesha256("${path.module}/autoscaling/tf_init/compute-nodes.tf")]))
+    helper_hash   = sha256(join("", [filesha256("${path.module}/bin/autoscaling_instance_monitor.py"), filesha256("${path.module}/autoscaling/tf_init/cluster-network-configuration.tf"), filesha256("${path.module}/autoscaling/tf_init/compute-nodes.tf")]))
     settings_hash = sha256(jsonencode([
       var.autoscaling_failure_notifications_enabled,
       local.autoscaling_failure_topic_id,
@@ -41,10 +41,7 @@ resource "null_resource" "autoscaling_instance_monitor_deploy" {
     user        = local.controller_username
     private_key = tls_private_key.ssh.private_key_pem
   }
-  provisioner "file" {
-    source      = "${path.module}/autoscaling/tf_init/instance-pool-configuration.tf"
-    destination = "/opt/oci-hpc/autoscaling/tf_init/instance-pool-configuration.tf"
-  }
+  # The guard deploys the pool template after installing its volume tag reader.
   provisioner "file" {
     source      = "${path.module}/autoscaling/tf_init/cluster-network-configuration.tf"
     destination = "/opt/oci-hpc/autoscaling/tf_init/cluster-network-configuration.tf"

@@ -15,9 +15,9 @@ locals {
   autoscaling_revision = trimspace(file("${path.module}/conf/SOURCE_REVISION"))
   autoscaling_files = [
     "bin/install_autoscaling_scheduler.sh", "bin/autoscaling_instance_monitor.py",
-    "bin/autoscaling_guard.py", "bin/create_cluster.sh", "bin/configure_as.sh",
+    "bin/autoscaling_requests.py", "bin/autoscaling_guard.py", "bin/create_cluster.sh", "bin/configure_as.sh",
     "bin/delete_cluster.sh", "bin/initial_configure_state.py", "bin/autoscaling_recovery.py",
-    "bin/autoscaling_pool_check.py", "bin/autoscaling_failure_notify.py",
+    "bin/resize.py", "bin/autoscaling_pool_check.py", "bin/autoscaling_failure_notify.py",
     "autoscaling/crontab/autoscale_slurm.sh", "autoscaling/crontab/autoscale_slurm_disable-resize.sh",
     "autoscaling/tf_init/instance-pool.tf", "autoscaling/tf_init/instance-pool-configuration.tf"
   ]
@@ -31,7 +31,7 @@ resource "null_resource" "autoscaling_guard_deploy" {
     setup_id      = count.index == 0 ? null_resource.cluster.id : null_resource.cluster_backup[0].id
     version       = trimspace(file("${path.module}/conf/VERSION"))
     revision      = can(regex("^[0-9a-f]{40}$", local.autoscaling_revision)) ? local.autoscaling_revision : "unknown"
-    helper_hash   = sha256(join("", [for path in local.autoscaling_files : filesha256("${path.module}/${path}")]))
+    helper_hash   = sha256(join("", [for relative_file in local.autoscaling_files : filesha256("${path.module}/${relative_file}")]))
     settings_hash = sha256(jsonencode([var.autoscaling_failure_threshold, local.controller_username]))
   }
   depends_on = [
@@ -68,6 +68,16 @@ resource "null_resource" "autoscaling_guard_deploy" {
     source      = "${path.module}/bin/autoscaling_failure_notify.py"
     destination = "/opt/oci-hpc/bin/autoscaling_failure_notify.py"
   }
+  # Install the backward-compatible reader before publishing the new tag format.
+  provisioner "file" {
+    source      = "${path.module}/bin/resize.py"
+    destination = "/opt/oci-hpc/bin/resize.py.new"
+  }
+  provisioner "remote-exec" {
+    inline = [
+      "chmod 755 /opt/oci-hpc/bin/resize.py.new && mv -f /opt/oci-hpc/bin/resize.py.new /opt/oci-hpc/bin/resize.py"
+    ]
+  }
   provisioner "file" {
     source      = "${path.module}/autoscaling/tf_init/instance-pool-configuration.tf"
     destination = "/opt/oci-hpc/autoscaling/tf_init/instance-pool-configuration.tf"
@@ -75,6 +85,10 @@ resource "null_resource" "autoscaling_guard_deploy" {
   provisioner "file" {
     source      = "${path.module}/autoscaling/tf_init/instance-pool.tf"
     destination = "/opt/oci-hpc/autoscaling/tf_init/instance-pool.tf"
+  }
+  provisioner "file" {
+    source      = "${path.module}/bin/autoscaling_requests.py"
+    destination = "/opt/oci-hpc/bin/autoscaling_requests.py"
   }
   provisioner "file" {
     source      = "${path.module}/bin/autoscaling_guard.py"

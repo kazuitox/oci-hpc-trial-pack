@@ -152,6 +152,7 @@ else
   failure_mode=pool
 fi
 if [[ "$failure_mode" == pool ]]; then
+  printf '%s\n' "${5-}" > .pool-job || exit 1
   date -u +%s > .pool-started || exit 1
   python3 -c 'import uuid; print(uuid.uuid4().hex)' > .pool-generation || exit 1
 fi
@@ -208,6 +209,14 @@ do
   if [ $status -eq 0 ]
   then
     echo "Successfully created $2 in $runtime seconds"
+    # Hand off the reservation before removing the build marker. Slurm may
+    # still report the triggering job as PENDING after Terraform succeeds.
+    if [[ "$failure_mode" == pool && "${OCI_HPC_AUTOMATIC_CREATE:-}" == 1 ]]; then
+      if ! cp currently_building .pool-ready.tmp || ! mv .pool-ready.tmp .pool-ready; then
+        echo "Cannot record pool registration for $2" >&2
+        exit 1
+      fi
+    fi
     rm currently_building
     if [ -f $monitoring_folder/activated ]
     then

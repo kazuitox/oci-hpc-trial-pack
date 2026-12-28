@@ -43,6 +43,39 @@ class SlurmUserTagsConfigurationTests(unittest.TestCase):
         values.update(changes)
         return environment().get_template("slurm.conf.j2").render(**values)
 
+    def test_flex_memory_for_future_nodes(self):
+        def node(keyword, shape="VM.Standard.E5.Flex", **options):
+            return dict(name=keyword + "-default", instance_keyword=keyword, shape=shape,
+                        private_subnet="10.0.0.0/24", hyperthreading=True,
+                        instance_pool_ocpus=2, **options)
+
+        nodes = [
+            node("hpc", instance_pool_custom_memory=True, instance_pool_memory=16),
+            node("auto", "VM.Standard.E6.Flex", instance_pool_custom_memory="false",
+                 instance_pool_memory=4),
+            node("arm", "VM.Standard.A1.Flex", instance_pool_custom_memory="true",
+                 instance_pool_memory="2"),
+            node("legacy"),
+            node("unset", instance_pool_custom_memory=None),
+            node("dense", "VM.DenseIO.E4.Flex", instance_pool_custom_memory=False),
+            node("missing", instance_pool_custom_memory=True),
+            node("fixed", "BM.Standard2.52", instance_pool_custom_memory=True,
+                 instance_pool_memory=16),
+        ]
+        rendered = self.render_slurm(queues=[dict(name="compute", default=True, instance_types=nodes)])
+        lines = [line for line in rendered.splitlines() if line.startswith("NodeName=compute-")]
+        self.assertEqual(len(lines), len(nodes))
+        self.assertIn("CoresPerSocket=2 ThreadsPerCore=2", lines[0])
+        self.assertIn("State=FUTURE Features=VM.Standard.E5.Flex,hpc-default", lines[0])
+        self.assertIn(" RealMemory=14745 ", lines[0])
+        self.assertLess(14745, 16131996 // 1024)  # results6 T05 MemTotal
+        self.assertIn(" RealMemory=29491 ", lines[1])
+        self.assertIn("ThreadsPerCore=1", lines[2])
+        self.assertIn(" RealMemory=1024 ", lines[2])
+        for line in lines[3:]:
+            self.assertNotIn("RealMemory=", line)
+        self.assertIn("SelectTypeParameters=CR_Core\n", rendered)
+
     def test_enabled_by_default_without_other_prologs(self):
         rendered = self.render_slurm()
         self.assertIn("Prolog=/etc/slurm/prolog.d/*", rendered)

@@ -193,7 +193,10 @@ terraform {
   }
 }
 %s
-locals { platform_type = "AMD_MILAN_BM" }
+locals {
+  platform_type = "AMD_MILAN_BM"
+  pool_volume_config = ""
+}
 resource "oci_core_instance_configuration" "instance_pool_configuration" {
   count = %s
   compartment_id = var.targetCompartment

@@ -301,6 +301,10 @@ def findings(instances, clusters, queues, nodes, busy, now, config):
             if reason is None:
                 if not local:
                     reason = 'LOCAL_RECORD_MISSING'
+                elif (local.get('generation') and local.get('members') and
+                      instance['id'] not in local['members'] and
+                      (instance.get('freeform-tags') or {}).get('oci:compute:instancepool')):
+                    reason = 'POOL_MEMBERSHIP_MISMATCH'
                 elif state != 'RUNNING':
                     reason = 'OCI_NOT_RUNNING'
                 elif not node:

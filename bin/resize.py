@@ -17,6 +17,7 @@ import fcntl
 from datetime import datetime
 
 LOCAL_BLOCK_VOLUME_DEVICE = "/dev/oracleoci/oraclevdc"
+LOCAL_BLOCK_VOLUME_TAG_CONFIG = "oci_hpc_local_block_volume_config"
 LOCAL_BLOCK_VOLUME_TAG_ENABLED = "oci_hpc_local_block_volume"
 LOCAL_BLOCK_VOLUME_TAG_SIZE = "oci_hpc_local_block_volume_size"
 LOCAL_BLOCK_VOLUME_TAG_VPUS = "oci_hpc_local_block_volume_vpus"
@@ -245,8 +246,40 @@ def get_active_instance_identities(compartment_id, cluster_id, cluster_type, exp
         raise RuntimeError("The active instance list contains duplicate hostnames or private IPs")
     return display_names, private_ips
 
+def decode_pool_volume_config(value):
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate field")
+        return fields
+
+    if not isinstance(value, str) or len(value) > 256:
+        raise ValueError("invalid tag length or type")
+    config = json.loads(value, object_pairs_hook=unique_fields)
+    if (not isinstance(config, dict) or set(config) != {"size", "vpus", "mount"}
+            or type(config["size"]) is not int or type(config["vpus"]) is not int
+            or not isinstance(config["mount"], str) or config["mount"] != config["mount"].strip()):
+        raise ValueError("invalid volume configuration")
+    # Normalize to the old representation to share ownership and path checks.
+    return {
+        LOCAL_BLOCK_VOLUME_TAG_ENABLED: "true",
+        LOCAL_BLOCK_VOLUME_TAG_SIZE: str(config["size"]),
+        LOCAL_BLOCK_VOLUME_TAG_VPUS: str(config["vpus"]),
+        LOCAL_BLOCK_VOLUME_TAG_MOUNT: config["mount"],
+    }
+
+
 def get_instance_local_block_volume_config(instance, inventory_dict, expected_cluster_name):
     tags = instance.freeform_tags or {}
+    if LOCAL_BLOCK_VOLUME_TAG_CONFIG in tags:
+        try:
+            decoded = decode_pool_volume_config(tags[LOCAL_BLOCK_VOLUME_TAG_CONFIG])
+        except ValueError as error:
+            raise RuntimeError("Instance "+instance.id+" has an invalid local Block Volume config tag") from error
+        if LOCAL_BLOCK_VOLUME_TAG_KEYS.intersection(tags) and any(
+                tags.get(key) != value for key, value in decoded.items()):
+            raise RuntimeError("Instance "+instance.id+" has conflicting local Block Volume tags")
+        tags = dict(tags, **decoded)
     present_tag_keys = LOCAL_BLOCK_VOLUME_TAG_KEYS.intersection(tags.keys())
     if not present_tag_keys:
         return {"enabled": False}
@@ -8448,6 +8481,8 @@ def getLaunchInstanceDetails(instance,comp_ocid,cn_ocid,new_display_name,local_b
     if cost_tags_enabled:
         launch_freeform_tags.pop("user", None)
         launch_defined_tags.setdefault("hpc-cost", {})["User"] = "Management"
+    # This separate Compute Cluster path writes its own legacy settings.
+    launch_freeform_tags.pop(LOCAL_BLOCK_VOLUME_TAG_CONFIG, None)
     launch_freeform_tags.update({
         LOCAL_BLOCK_VOLUME_TAG_ENABLED: "true" if local_block_volume_config["enabled"] else "false",
         LOCAL_BLOCK_VOLUME_TAG_SIZE: str(local_block_volume_config["size_in_gbs"]),

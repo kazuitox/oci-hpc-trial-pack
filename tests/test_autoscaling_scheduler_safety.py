@@ -10,6 +10,8 @@ import types
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'autoscaling/crontab/autoscale_slurm_disable-resize.sh'
 DEFS, MAIN = SCRIPT.read_text().split('\nautoscaling = getAutoscaling()\n', 1)
@@ -52,6 +54,111 @@ class SchedulerSafety(unittest.TestCase):
 
     def requests(self, *rows):
         return self.m.creationRequests(rows, self.m.config)
+
+    def test_both_schedulers_skip_permanent_unknown_and_changed_constraints(self):
+        fixed = dict(self.instance, name='permanent', permanent=True, default=False,
+                     instance_keyword='fixed')
+        self.m.config[0]['instance_types'].insert(0, fixed)
+        for script in (SCRIPT, SCRIPT.with_name('autoscale_slurm.sh')):
+            mod = types.ModuleType('scheduler')
+            exec(compile(script.read_text().split('\nautoscaling = getAutoscaling()')[0],
+                         str(script), 'exec'), mod.__dict__)
+            mod.clusters_path = str(self.root / 'clusters')
+            mod.config = self.m.config
+            mod.getClusters = lambda: []
+            for feature in ('permanent', 'missing', 'VM&permanent', 'VM', 'standard&VM', 'missing|VM'):
+                line = job(job_id='42_1').replace('(null)', feature, 1)
+                mod.getJobs = lambda *a: [line]
+                requests = mod.getstatus_slurm()[0]
+                if feature in ('permanent', 'missing', 'VM&permanent'):
+                    self.assertEqual(requests, [])
+                else:
+                    self.assertEqual(requests[0][1], 'standard')
+                    self.assertTrue(mod.stillPending(requests[0], mod.config))
+                    mod.getJobs = lambda *a: [job(job_id='42_1')]
+                    self.assertFalse(mod.stillPending(requests[0], mod.config))
+        with mock.patch.object(self.m.subprocess, 'Popen') as launch:
+            self.m.launchRequests([[1, 'permanent', 'batch-q', '5', 'alice']], self.m.config, {}, {}, {})
+            launch.assert_not_called()
+
+    def test_only_unregistered_members_reserve_capacity(self):
+        (self.cluster / 'currently_building').write_text('2 standard batch-q')
+        for registered in range(3):
+            self.m.getClusters.return_value = [NODE + str(i) for i in range(registered)]
+            _, _, _, builds, _, _, current, building = self.m.getstatus_slurm()
+            self.assertEqual(builds, [[2, 'standard', 'batch-q']])
+            self.assertEqual(building['batch-q']['standard'], 2 - registered)
+        self.m.getClusterName.return_value = 'batch-q-2-cpu-x'
+        self.assertEqual(self.m.getstatus_slurm()[-1]['batch-q']['standard'], 2)
+
+    def test_ready_pool_covers_registration_gap_but_expires(self):
+        (self.cluster / '.pool-job').write_text('4')
+        ready = self.cluster / '.pool-ready'
+        ready.write_text('2 standard batch-q')
+        self.m.getJobs.return_value = [job(job_id='4'), job(job_id='7')]
+        for n in (0, 1, 2):
+            self.m.getClusters.return_value = [NODE + str(i) for i in range(n)]
+            requests, _, _, builds, _, _, _, building = self.m.getstatus_slurm()
+            self.assertEqual(building['batch-q']['standard'], 2 - n)
+            self.assertEqual([r[3] for r in self.m.uncoveredRequests(requests, builds)], ['7'])
+        self.m.getClusters.return_value = []
+        os.utime(ready, (1, 1))
+        requests, _, _, builds, _, _, _, building = self.m.getstatus_slurm()
+        self.assertEqual(building, {})
+        self.assertEqual(self.m.uncoveredRequests(requests, builds), requests)
+        self.assertEqual(len(requests), 2)
+
+    def test_success_publishes_reservation_before_build_marker_removal(self):
+        source = (ROOT / 'bin/create_cluster.sh').read_text()
+        block = source[source.index('    # Hand off the reservation'):source.index('    if [ -f $monitoring_folder/activated ]', source.index('    # Hand off the reservation'))]
+        for mode, automatic in [('network', '1'), ('pool', '0'), ('pool', '1')]:
+            marker = self.cluster / 'currently_building'
+            marker.write_text('2 standard batch-q')
+            subprocess.run(['bash', '-c', block], cwd=self.cluster, check=True,
+                           env=dict(os.environ, failure_mode=mode, OCI_HPC_AUTOMATIC_CREATE=automatic))
+            self.assertFalse(marker.exists())
+            self.assertEqual((self.cluster / '.pool-ready').exists(), mode == 'pool' and automatic == '1')
+        self.assertEqual((self.cluster / '.pool-ready').read_text(), '2 standard batch-q')
+
+    def test_registered_pool_covers_its_pending_job_after_build_marker_removed(self):
+        # results8: the pool completed at :00, cron ran at :01, job started at :02.
+        (self.cluster / '.pool-job').write_text('4\n')
+        self.m.getClusters.return_value = [NODE, NODE + '2']
+        self.m.getJobs.return_value = [job('ReqNodeNotAvail', '4')]
+        self.m.getNodeSnapshot.return_value = dict(snapshot(), LastBusyTime='Unknown')
+        with mock.patch.object(self.m.subprocess, 'Popen') as launch, mock.patch.object(self.m.time, 'sleep'):
+            for _ in range(2):
+                requests, _, _, _, _, used, current, building = self.m.getstatus_slurm()
+                self.assertEqual(current['batch-q']['standard'], 2)
+                self.assertEqual(building, {})
+                self.m.launchRequests(requests, self.m.config, used, current, building)
+            launch.assert_not_called()
+
+    def test_pool_reservation_is_job_specific_across_registration(self):
+        (self.cluster / '.pool-job').write_text('4_2')
+        marker = self.cluster / 'currently_building'
+        marker.write_text('2 standard batch-q')
+        self.m.getJobs.return_value = [job(job_id='4_1'), job(job_id='4_2')]
+        self.m.getClusters.return_value = []
+        requests, _, _, builds, *_ = self.m.getstatus_slurm()
+        self.assertEqual([r[3] for r in self.m.uncoveredRequests(requests, builds)], ['4_1'])
+        marker.unlink()
+        self.m.getClusters.return_value = [NODE, NODE + '2']
+        self.assertEqual([r[3] for r in self.m.getstatus_slurm()[0]], ['4_1'])
+        (self.cluster / '.pool-job').write_text('9')
+        self.assertEqual(len(self.m.getstatus_slurm()[0]), 2)
+
+    def test_no_stale_reservation_for_busy_or_insufficient_pool(self):
+        (self.cluster / '.pool-job').write_text('5')
+        self.m.getJobs.return_value = [job()]
+        self.assertEqual(len(self.m.getstatus_slurm()[0]), 1)
+        self.m.getClusters.return_value = [NODE, NODE + '2']
+        self.m.getNodeSnapshot.return_value = dict(snapshot('MIXED'), CPUAlloc='1')
+        self.assertEqual(len(self.m.getstatus_slurm()[0]), 1)
+
+    def test_legacy_build_reserves_only_one_matching_request(self):
+        requests = self.requests(job(job_id='4'), job(job_id='5'))
+        self.assertEqual(self.m.uncoveredRequests(requests, [[2, 'standard', 'batch-q']]), requests[1:])
 
     def test_only_resource_and_scheduling_reasons_create(self):
         for reason in ('Resources', 'ReqNodeNotAvail', 'ReqNodeNotAvail, UnavailableNodes:n1', 'Priority'):

@@ -30,6 +30,20 @@ Resource Manager 用のルート構成は Terraform **1.5.x** を対象にして
 
 変更履歴は [CHANGELOG.md](CHANGELOG.md) を参照してください。
 
+## 自動削除中に Compute が停止した場合
+
+リサイズ無効版の通常の自動削除では、Terraform が IP アドレスと inventory を解放する前に、削除対象が Slurm の FUTURE 状態に戻り、対応する inactive スイッチに所属することを確認します。Compute への SSH が失敗していても、削除記録と Terraform の世代、inventory、Slurm の所属が一致し、対象が DRAIN 済みかつ使用中のジョブがなければ、Controller 側から回収します。回収には既存の slurm_topology モジュール、ansible コマンドと Slurm 管理権限が必要です。
+
+確認できない場合は削除を保留し、作業領域と削除記録を保持します。再試行の上限に達した場合は管理者の確認が必要です。保留中は OCI リソースの課金が続く可能性があります。削除ログの Slurm cleanup unverified とその直前のエラー、対象世代、ジョブ、ノード状態、Topology、OCI リソースを照合してください。作業領域やマーカーを手動で消さないでください。
+
+## Slurm の Flex ノードとメモリ要求
+
+対応する VM Flex のノード定義では、FUTURE の段階から `RealMemory` を MiB 単位で設定します。`queues.conf` の `instance_pool_custom_memory` が true の場合は `instance_pool_memory`、false の場合は Terraform と同じ 16 GiB × OCPU 数を基準とします。DenseIO の自動設定は専用の OCPU 入力が必要なため対象外です。固定 Shape とメモリ設定のない旧定義は従来の動作を維持します。
+
+OS 用の余裕として容量の 10% または 1 GiB の大きい方を差し引きます。差し引く量は容量の半分を上限とし、残りを MiB 単位で切り捨てます。16 GiB なら 14745 MiB です。これは設定上の見積もりです。利用するイメージの `slurmd -C` が報告する値以下であることを確認してください。`CR_Core` は維持するため、複数ジョブ間のメモリ消費の合計を制限する設定ではありません。
+
+既存環境では Slurm のテンプレート更新と設定の再生成・反映が必要です。反映後は FUTURE と登録後の両方で `RealMemory` を確認し、`--mem=16M` の新規起動、登録済みノードの再利用、メモリ指定なしの実行、自動削除を確認してください。
+
 ## Autoscaling の識別子と topology 更新
 
 `queues.conf` の `instance_keyword` は、`e5` と `e5-lite` のように一方が他方の先頭部分になる値も使えます。修正版は Switch 名を完全一致で照合し、必要な一覧の取得・展開に失敗した場合は `topology.conf` を更新しません。既存のキーワード・ノード名・クラスター名を維持します。 hostlist の展開・圧縮では `SLURM_CLUSTERS` を子プロセスの環境から除外し、コントローラーの `SLURM_CONF` は保持します。
@@ -245,11 +259,13 @@ VM の HT 設定は、対象 AD の Shape が返す対応情報を確認し、`A
 
 OCI の起動時 HT 設定の変更は、新規作成する VM が対象です。Instance Configuration を変更しても、既存 VM の OCI 上の HT 設定には自動反映されません。初期 Permanent node はスタックの `hyperthreading` を使用します。既存環境では、コントローラの `/opt/oci-hpc/autoscaling/tf_init` と関連する playbook を更新してから、新しいクラスターを作成してください。仕様の根拠と実機での確認手順は[VM の HT 制御の調査資料](docs/vm-instance-pool-hyperthreading-feasibility.md)に記載しています。
 
-設定を変更した後は、Slurm 設定を再生成します。
+`queues.conf` の Shape を変更した場合も Slurm 設定の再生成が必要です。例えば `hpc-default` だけを E6 から E5 に変えた場合、再生成するまでは FUTURE ノードが E6 を広告し続けます。サービスの再起動を伴う場合があるため、ジョブとクラスターの作成・削除がない時間帯にプライマリ Controller で実行してください。通常の変更に `--initial` は不要です。
 
 ```bash
 /opt/oci-hpc/bin/slurm_config.sh
 ```
+
+反映後は `scontrol --future show nodes -o` で対象ノードの AvailableFeatures と `queues.conf` の Shape・型名が一致することを確認します。動的型だけを変更した場合、Permanent 型の Shape は変更前のままです。
 
 実行時に `queues.conf` 全体を検証します。Intel VM など AMD / Arm と判定できない VM の `hyperthreading=false`、HT 値の未設定・不正値、`instance_keyword` の重複を検出すると、該当するキュー名・インスタンスタイプ名を表示して終了します。Slurm 設定は反映せず、`--initial` でもトポロジーファイルの削除や Slurm の再設定より前に止まります。AMD の Shape ごとの実際の SMT 対応状況は、引き続き Terraform が OCI の情報で確認します。
 

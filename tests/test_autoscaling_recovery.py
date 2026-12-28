@@ -156,6 +156,169 @@ class RecoveryTests(unittest.TestCase):
     def scan(self):
         self.m.recoverWorkspaces(self.config)
 
+    def pending_verification(self):
+        self.mark_build()
+        Path('inventory').unlink()
+        Path('terraform.tfstate').unlink()
+        Path('.pool-job').write_text('1')
+        Path('.pool-generation').write_text('a' * 32)
+        Path('.pool-started').write_text('1767225600')
+        Path('.before-configure').touch()
+        Path('.cleanup-failure').write_text('listing failed')
+        self.scan()
+        self.assertFalse(Path('currently_building').exists())
+        self.assertTrue(Path(self.r.VERIFY).exists())
+        self.assertTrue(Path('.cleanup-failure').exists())
+        self.m.subprocess.Popen.assert_not_called()
+
+    def test_changed_or_missing_pool_job_never_releases_reservation(self):
+        self.pending_verification()
+        record = json.loads(Path(self.r.VERIFY).read_text())
+        self.m.runSlurm.return_value = 'SwitchName=inactive-batch-q-cpu-x'
+        job = Path('.pool-job')
+        for value in ('888', '', None):
+            with self.subTest(value=value), mock.patch('autoscaling_pool_check.main', return_value=0) as lookup, \
+                    mock.patch.object(self.r.time, 'time', return_value=record['after'] + 1):
+                if value is None:
+                    job.unlink()
+                else:
+                    job.write_text(value)
+                self.scan()
+                lookup.assert_not_called()
+                self.assertTrue(self.folder.exists())
+                self.assertEqual(json.loads(Path(self.r.VERIFY).read_text()), record)
+                self.m.subprocess.Popen.assert_not_called()
+
+    def test_build_transition_during_slurm_snapshot_defers_only_affected_type(self):
+        self.kind.update(max_cluster_count=3, max_number_nodes=2)
+        self.config.append(dict(name='other', instance_types=[self.kind]))
+        self.m.getJobs = lambda *args: [row('101'), row('909').replace('batch-q', 'other')]
+        marker = self.folder / 'currently_building'
+
+        def dispatched():
+            self.m.subprocess.Popen.reset_mock()
+            requests, _, _, _, _, used, current, building = self.m.getstatus_slurm()
+            self.m.launchRequests(requests, self.config, used, current, building)
+            return [call.args[0][7] for call in self.m.subprocess.Popen.call_args_list]
+
+        for mode in ('gone', 'replace', 'during-read', 'workspace-gone'):
+            with self.subTest(mode=mode):
+                marker.write_text('2 standard batch-q')
+                def clusters():
+                    if mode == 'gone':
+                        marker.unlink()
+                    elif mode == 'replace':
+                        temp = self.folder / '.building.tmp'
+                        temp.write_text('1 standard batch-q')
+                        temp.replace(marker)
+                    elif mode == 'workspace-gone':
+                        self.folder.rename(self.folder.parent / '.archived')
+                    return []
+
+                original = Path.read_text
+                def read(path, *args, **kwargs):
+                    if mode == 'during-read' and path == marker:
+                        path.unlink()
+                    return original(path, *args, **kwargs)
+
+                self.m.getClusters = clusters
+                try:
+                    with mock.patch.object(Path, 'read_text', read):
+                        self.assertEqual(dispatched(), ['909'])
+                finally:
+                    if mode == 'workspace-gone':
+                        (self.folder.parent / '.archived').rename(self.folder)
+                self.m.getClusters = lambda: []
+                self.assertEqual(dispatched(), ['101', '909'] if not marker.exists()
+                                 or mode == 'replace' else ['909'])
+
+    def test_in_place_rewrite_with_identical_metadata_blocks_dispatch(self):
+        # R5-01: a coarse filesystem clock can give both writes the same ctime.
+        self.kind.update(max_cluster_count=2, max_number_nodes=2)
+        self.config.append(dict(name='other', instance_types=[self.kind]))
+        self.m.getJobs = lambda *args: [row('101'), row('909').replace('batch-q', 'other')]
+        marker = self.folder / 'currently_building'
+        marker.write_text('2 standard batch-q')
+        version = self.m.buildMarkerVersion(marker)
+
+        def rewrite():
+            marker.write_text('1 standard batch-q')
+            return []
+
+        def dispatch():
+            self.m.subprocess.Popen.reset_mock()
+            requests, _, _, _, _, used, current, building = self.m.getstatus_slurm()
+            self.m.launchRequests(requests, self.config, used, current, building)
+            return [call.args[0][7] for call in self.m.subprocess.Popen.call_args_list]
+
+        with mock.patch.object(self.m, 'buildMarkerVersion', return_value=version):
+            self.m.getClusters = rewrite
+            self.assertEqual(dispatch(), ['909'])
+            self.m.getClusters = lambda: []
+            self.assertEqual(dispatch(), ['101', '909'])
+
+    def test_corrupt_build_marker_blocks_only_affected_capacity(self):
+        self.kind.update(max_cluster_count=3, max_number_nodes=2)
+        self.m.getClusters = lambda: []
+        self.m.getJobs = lambda *args: [row('2')]
+        marker = Path('currently_building')
+        for bad in ('NaN standard batch-q', '0 standard batch-q', '-1 standard batch-q',
+                    '2 unknown batch-q', '2 standard other', '2 standard', '', '1 standard batch-q extra'):
+            with self.subTest(marker=bad):
+                marker.write_text(bad)
+                requests, _, _, _, _, used, current, building = self.m.getstatus_slurm()
+                self.m.launchRequests(requests, self.config, used, current, building)
+                self.m.subprocess.Popen.assert_not_called()
+        self.config.append(dict(name='other', instance_types=[self.kind]))
+        self.m.getJobs = lambda *args: [row('2'), row('3').replace('batch-q', 'other')]
+        self.assertEqual([r[3] for r in self.m.getstatus_slurm()[0]], ['3'])
+        self.m.getJobs = lambda *args: [row('2')]
+        marker.write_text('1 standard batch-q')
+        requests, _, _, _, _, used, current, building = self.m.getstatus_slurm()
+        self.m.launchRequests(requests, self.config, used, current, building)
+        self.m.subprocess.Popen.assert_called_once()
+
+    def test_no_state_read_only_retry_and_other_job(self):
+        self.pending_verification()
+        self.kind['max_cluster_count'] = 2
+        self.m.getClusters = lambda: []
+        self.m.getJobs = lambda *args: [row('1'), row('2')]
+        requests, _, _, builds, _, used, current, building = self.m.getstatus_slurm()
+        self.assertEqual([r[3] for r in requests], ['2'])
+        self.assertEqual(builds, [])
+        self.assertEqual(building['batch-q']['standard'], 1)
+        self.m.launchRequests(requests, self.config, used, current, building)
+        self.assertEqual(self.m.subprocess.Popen.call_args.args[0][4], 'batch-q-2-cpu-x')
+        self.m.subprocess.Popen.reset_mock()
+        self.m.runSlurm.return_value = 'SwitchName=inactive-batch-q-cpu-x'
+        with mock.patch('autoscaling_pool_check.main', side_effect=[1, 0]) as lookup:
+            self.scan()
+            lookup.assert_not_called()
+            for _ in range(2):
+                after = json.loads(Path(self.r.VERIFY).read_text())['after']
+                with mock.patch.object(self.r.time, 'time', return_value=after):
+                    self.scan()
+            self.assertEqual(lookup.call_count, 2)
+        self.assertFalse(self.folder.exists())
+        self.assertEqual(len(list(self.folder.parent.glob('.verified-*/.cleanup-failure'))), 1)
+        self.m.subprocess.Popen.assert_not_called()
+
+    def test_no_state_retries_bounded_and_generation_fenced(self):
+        self.pending_verification()
+        with mock.patch('autoscaling_pool_check.main', return_value=1) as lookup:
+            Path('.pool-generation').write_text('b' * 32)
+            with mock.patch.object(self.r.time, 'time', return_value=10**12):
+                self.scan()
+            lookup.assert_not_called()
+            Path('.pool-generation').write_text('a' * 32)
+            for _ in range(5):
+                after = json.loads(Path(self.r.VERIFY).read_text())['after']
+                with mock.patch.object(self.r.time, 'time', return_value=after):
+                    self.scan()
+            self.assertEqual(lookup.call_count, 3)
+        self.assertTrue(Path('.cleanup-failure').exists())
+        self.m.subprocess.Popen.assert_not_called()
+
     def test_live_operation_resize_and_terraform_block_recovery(self):
         self.mark_build()
         for filename in (self.r.LOCK, '.oci-hpc-resize.lock', 'terraform.tfstate'):
@@ -270,6 +433,159 @@ class RecoveryTests(unittest.TestCase):
             self.m.checkRecovery('--begin-delete', NAME, NODE, self.config)
         self.assertFalse(Path(self.r.JOURNAL).exists())
 
+    def setup_slurm_cleanup(self, snapshot='DOWN+DRAIN'):
+        self.r.begin(self.folder, [NODE], normal_delete=True)
+        self.m.getNodeSnapshot.return_value = state(snapshot)
+        self.switch = NAME
+        def control(args):
+            if 'topology' in args:
+                return 'SwitchName={} Nodes={}'.format(self.switch, NODE)
+            if 'hostnames' in args:
+                return args[-1]
+            if 'update' in args:
+                self.m.getNodeSnapshot.return_value = state('FUTURE')
+            if 'reconfigure' in args:
+                self.switch = 'inactive-batch-q-cpu-x'
+        self.m.runSlurm.side_effect = control
+
+    def finish_slurm(self):
+        self.m.checkRecovery('--finish-slurm', NAME, 'AUTO', self.config)
+
+    def test_finish_after_pool_restart_and_successful_ansible_is_read_only(self):
+        # results9: by the time --finish-slurm ran, Ansible had already
+        # returned the node and its topology after OCI restarted the member.
+        self.setup_slurm_cleanup('FUTURE')
+        self.switch = 'inactive-batch-q-cpu-x'
+        self.finish_slurm()
+        self.m.subprocess.run.assert_not_called()
+        self.assertFalse(any('update' in c.args[0] or 'reconfigure' in c.args[0]
+                             for c in self.m.runSlurm.call_args_list))
+
+    def test_unresponsive_drained_member_can_be_returned_without_restart(self):
+        self.setup_slurm_cleanup('IDLE+DRAIN+NOT_RESPONDING')
+        self.finish_slurm()
+        self.m.ensureNoJobs.assert_called_once_with([NODE])
+        self.assertEqual(self.switch, 'inactive-batch-q-cpu-x')
+        self.assertEqual(self.m.getNodeSnapshot.return_value['State'], 'FUTURE')
+        self.assertEqual(self.m.subprocess.run.call_args.args[0][:5], ['ansible-playbook', '-i', 'localhost,', '-c', 'local'])
+
+    def test_restarted_member_that_lost_drain_cannot_be_reclaimed(self):
+        self.setup_slurm_cleanup('IDLE+DRAIN+NOT_RESPONDING')
+        # A fresh registration without the deletion fence must abort cleanup.
+        self.m.getNodeSnapshot.return_value = state('IDLE+NOT_RESPONDING')
+        with self.assertRaisesRegex(self.m.SafetyCheckError, 'fence lost'):
+            self.finish_slurm()
+        self.m.subprocess.run.assert_not_called()
+        self.assertFalse(any('update' in c.args[0] for c in self.m.runSlurm.call_args_list))
+        self.assertTrue(Path(self.r.JOURNAL).is_file())
+
+    def test_stopped_compute_cleanup_needs_no_compute_ssh(self):
+        self.setup_slurm_cleanup()
+        plays = []
+        def capture(cmd, **kw):
+            plays.append(json.loads(Path(cmd[-1]).read_text()))
+        self.m.subprocess.run.side_effect = capture
+        self.finish_slurm()
+        self.m.ensureNoJobs.assert_called_once_with([NODE])
+        args = self.m.subprocess.run.call_args.args[0]
+        self.assertFalse(Path(args[-1]).exists())
+        self.assertEqual(args[:5], ['ansible-playbook', '-i', 'localhost,', '-c', 'local'])
+        self.assertEqual(plays[0][0]['tasks'][0]['slurm_topology'], dict(path='/etc/slurm/topology.conf',
+            action='remove', cluster=NAME, inactive='inactive-batch-q-cpu-x', nodes=[NODE]))
+        self.finish_slurm()
+        self.assertEqual(self.m.subprocess.run.call_count, 1)
+
+    def test_topology_failure_after_future_can_retry(self):
+        self.setup_slurm_cleanup()
+        self.m.subprocess.run.side_effect = subprocess.CalledProcessError(4, 'ansible-playbook')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.finish_slurm()
+        self.assertEqual(self.switch, NAME)
+        self.assertEqual(self.m.getNodeSnapshot.return_value['State'], 'FUTURE')
+        self.assertTrue(Path(self.r.JOURNAL).is_file())
+        self.assertFalse(Path(self.m.subprocess.run.call_args.args[0][-1]).exists())
+        self.m.subprocess.run.side_effect = None
+        self.finish_slurm()
+        self.assertEqual(self.switch, 'inactive-batch-q-cpu-x')
+        self.assertEqual(sum('update' in c.args[0] for c in self.m.runSlurm.call_args_list), 1)
+
+    @unittest.skipUnless(shutil.which('ansible-playbook'), 'Ansible CLI required')
+    def test_controller_only_recovery_with_real_topology_module(self):
+        self.setup_slurm_cleanup()
+        topology = self.root / 'topology.conf'
+        topology.write_text('SwitchName=inactive-batch-q-cpu-x Nodes=batch-q-cpu-x-node-1\n'
+                            'SwitchName=' + NAME + ' Nodes=' + NODE + '\n'
+                            'SwitchName=' + NAME + '-other Nodes=batch-q-cpu-x-node-7\n')
+        control = self.root / 'scontrol'
+        control.write_text("""#!/bin/bash
+case "$2" in
+  hostname) echo "$3" | tr ',' '\n' ;;
+  hostlistsorted) echo "$3" ;;
+  *) exit 1 ;;
+esac
+""")
+        control.chmod(0o700)
+        def execute(cmd, **kw):
+            # Exercise the same local playbook without sudo or /etc.
+            self.assertEqual(cmd[0], 'ansible-playbook')
+            cmd.remove('-b')
+            path = Path(cmd[-1])
+            play, = json.loads(path.read_text())
+            self.assertEqual(play['hosts'], 'localhost')
+            self.assertFalse(play['gather_facts'])
+            play['tasks'][0]['slurm_topology']['path'] = str(topology)
+            path.write_text(json.dumps([play]))
+            cmd.extend(['-e', 'ansible_python_interpreter=' + sys.executable])
+            return subprocess.run(cmd, env=dict(os.environ,
+                PATH=str(self.root) + os.pathsep + os.environ['PATH']), **kw)
+        self.m.script_path = str(ROOT / 'bin')
+        self.m.subprocess.run.side_effect = execute
+        self.finish_slurm()
+        self.assertEqual(topology.read_text(),
+                         'SwitchName=inactive-batch-q-cpu-x Nodes=batch-q-cpu-x-node-1,' + NODE +
+                         '\nSwitchName=' + NAME + '-other Nodes=batch-q-cpu-x-node-7\n')
+
+    def test_future_node_with_stale_switch_is_repaired(self):
+        self.setup_slurm_cleanup('FUTURE')
+        self.finish_slurm()
+        self.assertFalse(any('update' in c.args[0] for c in self.m.runSlurm.call_args_list))
+        self.assertEqual(self.switch, 'inactive-batch-q-cpu-x')
+
+    def test_cleanup_rejects_busy_unfenced_and_foreign_nodes(self):
+        for value in ('ALLOCATED+DRAIN', 'IDLE', 'COMPLETING+DRAIN'):
+            self.setup_slurm_cleanup(value)
+            with self.assertRaises(self.m.SafetyCheckError):
+                self.finish_slurm()
+        self.setup_slurm_cleanup()
+        self.switch = NAME + '-other'
+        with self.assertRaises(self.m.SafetyCheckError):
+            self.finish_slurm()
+        self.switch = NAME
+        self.m.ensureNoJobs.side_effect = self.m.SafetyCheckError('suspended')
+        with self.assertRaises(self.m.SafetyCheckError):
+            self.finish_slurm()
+        self.m.subprocess.run.assert_not_called()
+        self.assertFalse(any('update' in c.args[0] for c in self.m.runSlurm.call_args_list))
+
+    def test_cleanup_rejects_replaced_generation_or_inventory(self):
+        self.setup_slurm_cleanup()
+        self.terraform(lineage='replaced')
+        with self.assertRaises(ValueError):
+            self.finish_slurm()
+        self.terraform()
+        p = Path('inventory')
+        p.write_text(p.read_text().replace('10.0.0.5', '10.0.0.6'))
+        with self.assertRaises(self.m.SafetyCheckError):
+            self.finish_slurm()
+        self.m.runSlurm.assert_not_called()
+
+    def test_failed_local_topology_keeps_journal(self):
+        self.setup_slurm_cleanup()
+        self.m.subprocess.run.side_effect = subprocess.CalledProcessError(2, 'ansible')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.finish_slurm()
+        self.assertTrue(Path(self.r.JOURNAL).is_file())
+
     def test_shell_destroy_failure_is_retried_even_after_slurm_and_inventory_loss(self):
         # Execute the real deletion flow against a private tree. Neither the
         # real Terraform binary nor any external controller script is invoked.
@@ -283,7 +599,7 @@ class RecoveryTests(unittest.TestCase):
         (cron / CRON.name).write_text(CRON.read_text()
             .replace('/opt/oci-hpc/conf/queues.conf', str(queues))
             .replace('/opt/oci-hpc/bin', str(tools)))
-        for helper in ('initial_configure_state.py', 'autoscaling_recovery.py'):
+        for helper in ('initial_configure_state.py', 'autoscaling_recovery.py', 'autoscaling_requests.py'):
             shutil.copy(ROOT / 'bin' / helper, tools)
         (tools / 'resize.py').write_text('raise SystemExit(0)\n')
         script = tools / 'delete_cluster.sh'
@@ -293,12 +609,13 @@ class RecoveryTests(unittest.TestCase):
         for name, body in {
                 'flock': 'exit 0',
                 'sleep': 'exit 0',
-                'cleanup.sh': 'exit 0',
+                'cleanup.sh': 'touch cleaned',
+                'sudo': 'exit 1',
                 'squeue': 'exit 0',
                 'scontrol': """case "$*" in
-                    *'show topology'*) if [ -f inventory ]; then echo 'SwitchName=batch-q-1-cpu-x Nodes=batch-q-cpu-x-node-6'; fi ;;
+                    *'show topology'*) if [ -f cleaned ]; then echo 'SwitchName=inactive-batch-q-cpu-x Nodes=batch-q-cpu-x-node-6'; elif [ -f inventory ]; then echo 'SwitchName=batch-q-1-cpu-x Nodes=batch-q-cpu-x-node-6'; fi ;;
                     *'show hostnames'*) echo batch-q-cpu-x-node-6 ;;
-                    *'show node '*) echo "NodeName=batch-q-cpu-x-node-6 State=$FAKE_STATE CPUAlloc=0 LastBusyTime=2020-01-01T00:00:00" ;;
+                    *'show node '*) if [ -f inventory ] && [ -f cleaned ]; then FAKE_STATE=FUTURE; fi; echo "NodeName=batch-q-cpu-x-node-6 State=$FAKE_STATE CPUAlloc=0 LastBusyTime=2020-01-01T00:00:00" ;;
                     *) exit 2 ;;
                 esac""",
                 'terraform': """if [ "$1" == destroy ]; then
@@ -317,7 +634,21 @@ class RecoveryTests(unittest.TestCase):
         def execute(mode, arg):
             return subprocess.run(['bash', str(script), NAME, mode, arg], cwd=self.root, env=env,
                                   text=True, capture_output=True, timeout=25)
+        # Simulate SSH failure and a failed local state update. No cloud
+        # destroy is allowed, and the journal remains eligible for retry.
+        cleanup = tools / 'cleanup.sh'
+        success = cleanup.read_text()
+        cleanup.write_text('#!/bin/bash\nexit 4\n')
         result = execute('AUTO', NODE)
+        self.assertIn('Slurm cleanup unverified', result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'calls').exists())
+        self.assertTrue(Path('inventory').exists())
+        saved = json.loads(Path(self.r.JOURNAL).read_text())
+        saved['after'] = 0
+        self.r.save(self.folder, saved)
+        cleanup.write_text(success)
+        result = execute('RETRY', saved['token'])
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual((self.root / 'calls').read_text().splitlines(), ['destroy'] * 6)
         self.assertTrue(Path('currently_destroying').exists())
