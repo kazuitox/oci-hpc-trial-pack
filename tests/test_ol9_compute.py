@@ -1,4 +1,4 @@
-"""Offline checks for the OL8 controller / OL9 compute split."""
+"""Offline checks for the OL8 and OL9 Controller and Compute combinations."""
 import json
 import os
 from pathlib import Path
@@ -27,6 +27,7 @@ class ImageSelection(unittest.TestCase):
         self.assertEqual({v['eq'][1] for v in choices}, {'Oracle Linux 8', 'Oracle Linux 9'})
         par = fields['slurm_ol9_rpm_par_url']
         self.assertTrue(par['sensitive'])
+        self.assertFalse(par['visible'])
         self.assertFalse(par['required'])
         variables = (ROOT / 'variables.tf').read_text()
         self.assertRegex(variables, r'variable "slurm_ol9_rpm_par_url" [^}]*sensitive\s*=\s*true')
@@ -60,9 +61,12 @@ class ImageSelection(unittest.TestCase):
         for prefix, value in [('controller_', 'controller8'), ('', 'market8')]:
             hcl = hcl.replace('oci_core_app_catalog_subscription.' + prefix +
                               'mp_image_subscription[0].listing_resource_id', json.dumps(value))
+        listing = (ROOT / 'marketplace.tf').read_text().split('    controller_listing = ')[1].split('    mp_controller_listing_id')[0]
+        hcl += 'locals {\n  controller_listing = ' + listing + '}\n'
+        hcl = hcl.replace('"controller8"', '(local.controller_listing == "HPC_OL9" ? "controller9" : "controller8")')
         for key in sorted(set(re.findall(r'var\.(\w+)', hcl))):
             hcl += 'variable "' + key + '" {}\n'
-        defaults = dict(ui_mode='SIMPLE', use_marketplace_image=False,
+        defaults = dict(ui_mode='SIMPLE', simple_ol9_controller=False, marketplace_listing_controller='HPC_OL8', use_marketplace_image=False,
                         use_marketplace_image_controller=True, import_gpcpu_image_from_object_storage=False,
                         import_compute_image_from_object_storage=False, compute_image_source_uri='uri',
                         compute_image_display_name='display', compute_image_operating_system='OS',
@@ -70,6 +74,12 @@ class ImageSelection(unittest.TestCase):
                         controller_username='opc', unsupported=True, image_ocid='manual', image='standard',
                         cluster_network=False)
         cases = [
+            ('Oracle Linux 9', True, 'imported', 'controller9', 'opc', dict(simple_ol9_controller=True)),
+            ('Oracle Linux 9', False, 'platform9', 'controller9', 'opc', dict(simple_ol9_controller=True)),
+            ('Oracle Linux 8', False, 'market8', 'controller8', 'opc',
+             dict(simple_ol9_controller=True, marketplace_listing_controller='HPC_OL9')),
+            ('Oracle Linux 9', False, 'market8', 'controller9', 'opc',
+             dict(ui_mode='ADVANCED', use_marketplace_image=True, marketplace_listing_controller='HPC_OL9')),
             ('Oracle Linux 8', True, 'imported', 'imported', 'opc', {}),
             ('OracleLinux8', False, 'market8', 'controller8', 'opc', {}),
             ('Oracle Linux 9', True, 'imported', 'controller8', 'opc', {}),
@@ -114,6 +124,10 @@ class ActionModule(ActionBase):
             out.write(json.dumps(args) + chr(10))
         if args['op'] == 'command':
             return dict(changed=False, rc=int(os.environ['OL9_RPM_RC']))
+        if args['op'] == 'get_url' and os.environ.get('OL9_FAILURE'):
+            msg = os.environ['OL9_FAILURE']
+            return dict(failed=True, status_code=404 if msg == 'missing' else -1,
+                        msg=msg + ' ' + args['url'], url=args['url'])
         if args['op'] == 'stat':
             return dict(changed=False, stat=dict(isreg=os.environ['OL9_STAGED'] == '1'))
         return dict(changed=False)
@@ -129,14 +143,14 @@ class SlurmRole(unittest.TestCase):
         plugins = self.root / 'action_plugins'
         plugins.mkdir()
         (plugins / 'probe.py').write_text(ACTION)
-        for name in ('el_vars.yml', 'ubuntu_vars.yml'):
+        for name in ('el_vars.yml', 'ubuntu_vars.yml', 'ol9_compute.yml'):
             shutil.copyfile(ROLE / 'vars' / name, self.root / name)
-        for name in ('main', 'controller', 'el8'):
+        for name in ('main', 'el8'):
             shutil.copyfile(TASKS / (name + '.yml'), self.root / (name + '.yml'))
         # Keep original include conditions, loops, registers and failed_when.
-        for name in ('el9', 'download_el9'):
+        for name in ('controller', 'el9', 'download_el9'):
             tasks = self.read(name)
-            for task in tasks + tasks[0 if name == 'el9' else 1]['block']:
+            for task in tasks + [step for t in tasks for step in t.get('block', [])]:
                 for op in ('command', 'stat', 'dnf', 'get_url', 'file'):
                     key = 'ansible.builtin.' + op
                     if key in task:
@@ -160,7 +174,7 @@ class SlurmRole(unittest.TestCase):
         (self.root / (name + '.yml')).write_text(json.dumps(tasks))
 
     def exercise(self, major='9', group='compute', installed=False, staged=True,
-                 par=False, rack=False, success=True):
+                 par=False, rack=False, success=True, failure=""):
         params = yaml.safe_load((ROLE / 'defaults/main.yml').read_text())
         params.update(ansible_distribution='Ubuntu' if major == '24' else 'OracleLinux',
                       ansible_os_family='Debian' if major == '24' else 'RedHat',
@@ -173,10 +187,13 @@ class SlurmRole(unittest.TestCase):
         trace.write_text('')
         env = dict(os.environ, OL9_TRACE=str(trace), OL9_RPM_RC='0' if installed else '1',
                    OL9_STAGED='1' if staged else '0',
-                   SLURM_OL9_RPM_PAR_URL='https://example.invalid/o/' if par else '')
+                   OL9_FAILURE=failure,
+                   SLURM_OL9_RPM_PAR_URL=('https://example.invalid/p/HIDDEN_TOKEN/o/' if failure
+                                          else 'https://example.invalid/o/' if par else ''))
         result = subprocess.run([PLAY, '-i', 'hosts', 'play.yml'], cwd=self.root, env=env,
                                 text=True, capture_output=True, timeout=60)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        self.output = result.stdout + result.stderr
         self.calls = [json.loads(line) for line in trace.read_text().splitlines()]
         return [call['op'] for call in self.calls]
 
@@ -206,7 +223,7 @@ class SlurmRole(unittest.TestCase):
         urls = [call['url'] for call in self.calls if call['op'] == 'get_url']
         self.assertTrue(urls)
         for url in urls:
-            self.assertTrue(url.startswith('https://example.invalid/o/slurm/ol9/'))
+            self.assertTrue(url.startswith('https://example.invalid/o/hpc-trial-pack/rpms/slurm/x86_64/23.02.5-1/ol9/'))
             self.assertTrue(url.endswith('.el9.x86_64.rpm'))
 
     def test_destroy_never_installs_packages(self):
@@ -214,6 +231,36 @@ class SlurmRole(unittest.TestCase):
             with self.subTest(rack=rack):
                 self.assertEqual(self.exercise(group='compute_to_destroy', rack=rack, par=True),
                                  ['destroy-rack-aware' if rack else 'destroy'])
+
+    def test_controller_download_precedes_common_and_server(self):
+        ops = self.exercise(group='controller', par=True)
+        self.assertLess(ops.index('get_url'), ops.index('stat'))
+        self.assertLess(ops.index('stat'), ops.index('common'))
+        self.assertLess(ops.index('common'), ops.index('server'))
+        self.assertNotIn('compute', ops)
+        paths = [c['path'] for c in self.calls if c['op'] == 'stat']
+        for daemon in ('slurmdbd', 'slurmctld'):
+            self.assertTrue(any('slurm-' + daemon + '-' in p and '.el9.' in p for p in paths))
+
+    def test_controller_missing_rpms_fail_before_install(self):
+        ops = self.exercise(group='controller', staged=False, success=False)
+        self.assertIn('stat', ops)
+        self.assertNotIn('common', ops)
+        self.assertNotIn('server', ops)
+
+    def test_download_failure_redacts_urls_and_blocks_install(self):
+        for reason, diagnostic in [('missing', 'HTTP 404'), ('SSL certificate', 'TLS certificate'),
+                                   ('Name or service not known', 'DNS resolution'),
+                                   ('timed out', 'connection timeout'), ('not writable', 'destination permissions'),
+                                   ('private raw message', 'without an HTTP error code')]:
+            with self.subTest(reason=reason):
+                ops = self.exercise(group='controller', success=False, failure=reason)
+                self.assertIn(diagnostic, self.output)
+                self.assertIn('slurm-slurmctld-23.02.5-1.el9.x86_64.rpm', self.output)
+                self.assertNotIn('HIDDEN_TOKEN', self.output)
+                self.assertNotIn('private raw message', self.output)
+                self.assertNotIn('install', ops)
+                self.assertNotIn('server', ops)
 
     def test_existing_os_dispatch(self):
         ops = self.exercise(major='8')

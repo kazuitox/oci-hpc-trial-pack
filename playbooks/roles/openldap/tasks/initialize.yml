@@ -1,0 +1,66 @@
+---
+# OpenLDAP 2.5+ registers pwdPolicy on module load, without a ppolicy.ldif.
+- name: Ensure the integrated password policy schema is available
+  when: >-
+    (ansible_distribution == 'OracleLinux' and ansible_distribution_major_version == '9') or
+    (ansible_distribution == 'Ubuntu' and ansible_distribution_version is version('22.04', '>='))
+  block:
+    - name: Check the active schema, including statically linked modules
+      command: ldapsearch -LLL -Q -Y EXTERNAL -H ldapi:/// -o ldif-wrap=no -s base -b cn=Subschema '(objectClass=subschema)' objectClasses
+      register: ldap_schema
+      changed_when: false
+
+    - name: Load ppolicy into the module list used by memberof
+      command:
+        cmd: ldapmodify -Q -Y EXTERNAL -H ldapi:///
+        stdin: |
+          dn: cn=module{0},cn=config
+          changetype: modify
+          add: olcModuleLoad
+          olcModuleLoad: ppolicy
+      when: >-
+        "'pwdpolicy'" not in ldap_schema.stdout | lower
+
+    - name: Verify pwdPolicy is registered before importing any data
+      command: ldapsearch -LLL -Q -Y EXTERNAL -H ldapi:/// -o ldif-wrap=no -s base -b cn=Subschema '(objectClass=subschema)' objectClasses
+      register: ldap_active_schema
+      changed_when: false
+      failed_when: >-
+        ldap_active_schema.rc != 0 or "'pwdpolicy'" not in ldap_active_schema.stdout | lower
+
+# Keep the original order (parents first). Never replace live uid/gid counters.
+- name: Validate or add each initial directory entry
+  include_tasks: seed_entry.yml
+  loop: "{{ lookup('file', 'local_schema.ldif').strip().split('\n\n') }}"
+  loop_control:
+    loop_var: ldap_record
+    label: "{{ ldap_record.splitlines()[0] }}"
+
+- name: Enable the default policy on the detected OL9 database
+  when: ansible_distribution == 'OracleLinux' and ansible_distribution_major_version == '9'
+  vars:
+    ldap_database_dn: "{{ mdb_dns[0][4:] }}"
+    ldap_policy_dn: cn=pwdDefaultPolicy,ou=Policies,dc=local
+  block:
+    - name: Inspect existing overlays without assuming their index
+      command: ldapsearch -LLL -Q -Y EXTERNAL -H ldapi:/// -b "{{ ldap_database_dn }}" -s one '(objectClass=olcPPolicyConfig)' olcPPolicyDefault
+      register: ldap_overlay
+      changed_when: false
+
+    - name: Add ppolicy after memberof and refint
+      command:
+        cmd: ldapmodify -Q -Y EXTERNAL -H ldapi:///
+        stdin: |
+          dn: olcOverlay=ppolicy,{{ ldap_database_dn }}
+          changetype: add
+          objectClass: olcOverlayConfig
+          objectClass: olcPPolicyConfig
+          olcOverlay: ppolicy
+          olcPPolicyDefault: {{ ldap_policy_dn }}
+      when: ldap_overlay.stdout | trim == ''
+
+    - name: Verify the default policy without overwriting an existing different policy
+      command: ldapsearch -LLL -Q -Y EXTERNAL -H ldapi:/// -b "{{ ldap_database_dn }}" -s one '(&(objectClass=olcPPolicyConfig)(olcPPolicyDefault={{ ldap_policy_dn }}))' dn
+      register: ldap_policy
+      changed_when: false
+      failed_when: "ldap_policy.rc != 0 or 'dn: ' not in ldap_policy.stdout"

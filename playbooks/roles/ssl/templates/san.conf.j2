@@ -11,5 +11,7 @@ commonName          = Common Name (e.g. server FQDN)
 [ req_ext ]               
 subjectAltName = @alt_names                         
 
-[alt_names]               
-DNS.1 = {{ ssl_cert_altname }}
+[alt_names]
+{% for dns in [ssl_cert_altname, 'controller', ssl_cert_fqdn, ssl_cert_fqdn.split('.')[0]] | unique %}
+DNS.{{ loop.index }} = {{ dns }}
+{% endfor %}

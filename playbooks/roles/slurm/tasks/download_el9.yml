@@ -9,16 +9,40 @@
 - name: Download the Oracle Linux 9 Slurm RPMs from Object Storage
   block:
     - name: Download each EL9 Slurm RPM using the configured PAR
+      become: true
       ansible.builtin.get_url:
         url: "{{ slurm_ol9_rpm_par_url.rstrip('/') }}/{{ [slurm_ol9_rpm_prefix.strip('/'), item] | reject('equalto', '') | join('/') }}"
         dest: "{{ download_path }}/slurm_rpms/{{ item }}"
         mode: "0644"
       loop: "{{ slurm_all_packages | map('regex_replace', '[.]el[0-9]+[.]', '.el9.') | list }}"
+      register: el9_downloads
       no_log: true
       delegate_to: 127.0.0.1
   rescue:
     - name: Report the EL9 Slurm RPM download failure
       ansible.builtin.fail:
+        # Only output known package names, numeric codes and fixed categories.
+        # get_url can include the full PAR in msg, url and invocation.
         msg: >-
-          Could not download the Oracle Linux 9 Slurm RPMs. Check the read-only PAR,
-          object prefix, package filenames and controller connectivity to Object Storage.
+          Could not download EL9 Slurm RPMs from {{ slurm_ol9_rpm_prefix }}.
+          {% for result in el9_downloads.results | default([]) if result.failed | default(false) %}
+          {% set reason = (result.msg | default('') ~ ' ' ~ result.response | default('')) | lower %}
+          {% set status = result.status_code | default(0) | int %}
+          {{ result.item | basename }}:
+          {% if 400 <= status <= 599 %}
+          HTTP {{ status }}
+          {% elif 'certificate' in reason or 'ssl' in reason or 'tls' in reason %}
+          TLS certificate or handshake failure
+          {% elif 'name resolution' in reason or 'name or service' in reason or 'getaddrinfo' in reason or 'nodename' in reason %}
+          DNS resolution failure
+          {% elif 'timed out' in reason or 'timeout' in reason %}
+          connection timeout
+          {% elif 'permission denied' in reason or 'not writable' in reason or 'no space' in reason %}
+          destination permissions or disk space
+          {% elif 'connection' in reason or 'network' in reason %}
+          network connection failure
+          {% else %}
+          transfer failed without an HTTP error code
+          {% endif %};
+          {% endfor %}
+          Check PAR access and expiry, object prefix, filenames and controller connectivity.

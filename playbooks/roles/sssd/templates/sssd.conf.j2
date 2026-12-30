@@ -20,7 +20,12 @@ access_provider = ldap
 chpass_provider = ldap
 cache_credentials = true
 entry_cache_timeout = 600
+{% if ansible_distribution | default('') == 'OracleLinux' and ansible_distribution_major_version | default('') == '9' %}
+ldap_uri = ldaps://{{ ol9_ldap_host | default('controller') }}
+ldap_tls_cacert = {{ sssd_ldap_tls_cacert | default('/etc/openldap/certs/cluster-ca.crt') }}
+{% else %}
 ldap_uri = ldaps://{{ hostvars[groups['controller'][0]]['ansible_fqdn'] }}
+{% endif %}
 ldap_search_base = dc=local
 ldap_network_timeout = 30
 ldap_access_order = expire

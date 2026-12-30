@@ -172,11 +172,30 @@ variable "ood_vnc_gpu_image_operating_system_version" {
   default = "8.10"
 }
 variable "slurm" { default = true }
+variable "simple_ol9_controller" {
+  type        = bool
+  default     = false
+  description = "Experimental OL9 Marketplace controller image for SIMPLE Oracle Linux 9 deployments."
+}
+
+locals {
+  # Release setting: read-only PAR through /o/ for the OL9 Slurm RPM prefix only.
+  bundled_ol9_rpm_par_url = "https://objectstorage.ap-tokyo-1.oraclecloud.com/p/W5VrrpIV6f-DFURCHNUREx1c3pZdlRBb3FQdcK7MTnHylHR9kQWTRa18a1UQgp-x/n/idqcucnenh88/b/kazuito-bucket/o/"
+  use_bundled_ol9_rpms = var.slurm && (
+    (local.effective_use_marketplace_image_controller && local.controller_listing == "HPC_OL9") ||
+    (local.simple_mode && local.cluster_os_key == "OracleLinux9") ||
+    (!local.simple_mode && local.compute_image_operating_system == "Oracle Linux" && startswith(local.compute_image_operating_system_version, "9"))
+  )
+  effective_ol9_rpm_par_url = var.slurm_ol9_rpm_par_url != "" ? var.slurm_ol9_rpm_par_url : (
+    local.use_bundled_ol9_rpms ? sensitive(local.bundled_ol9_rpm_par_url) : ""
+  )
+}
+
 variable "slurm_ol9_rpm_par_url" {
   type        = string
   default     = ""
   sensitive   = true
-  description = "Optional read-only Object Storage PAR base URL for the Slurm RPMs under slurm/ol9/."
+  description = "Optional override for the bundled read-only OL9 Slurm RPM PAR URL through /o/."
 }
 variable "slurm_ha" { default = false }
 variable "cost_tags_enabled" {
@@ -269,6 +288,7 @@ variable "marketplace_listing" {
 variable "marketplace_version_id" {
   type = map(string)
   default = {
+       "HPC_OL9" = "Oracle-Linux-9.5-2025.05.19-0-RHCK-OFED-24.10-1.1.4.0-2025.07.20-0"
        "HPC_OL8" = "Oracle-Linux-8.10-2025.07.21-0-OCA-RHCK-OFED-24.10-3.2.5.0-2025.08.21-0"
        "HPC_OL7" = "OracleLinux-7-OCA-RHCK-OFED-23.10-2.1.3.1-2024.05.08-0"
        "GPU_OL8_NV550" = "OracleLinux-8-OCA-RHCK-OFED-23.10-2.1.3.1-GPU-550-CUDA-12.4-2024.05.08-0"

@@ -59,6 +59,13 @@
         state: present
   when: ansible_distribution_major_version == '8' 
 
+- name: Install MySQL from OL9 AppStream
+  become: true
+  ansible.builtin.dnf:
+    name: [mysql-server, mysql, python3-PyMySQL]
+    state: present
+  when: ansible_distribution_major_version == '9'
+
 - name: Update SELinux context for {{ mysql_db_path }}
   become: true
   sefcontext:
@@ -115,7 +122,22 @@
   
   - meta: flush_handlers
 
+  - name: Initialize the local AppStream MySQL root account
+    become: true
+    community.mysql.mysql_user:
+      name: root
+      host: localhost
+      login_unix_socket: /var/lib/mysql/mysql.sock
+      check_implicit_admin: true
+      login_password: "{{ mysql_root_pwd }}"
+      password: "{{ mysql_root_pwd }}"
+      config_file: ''
+    no_log: true
+    when: ansible_distribution_major_version == '9'
+
   - name: get root password
+    when: ansible_distribution_major_version != '9'
+    no_log: true
     shell: "grep 'A temporary password is generated for root@localhost' /var/log/mysqld.log | awk -F ' ' '{print $(NF)}'"
     register: m_root_password
       

@@ -7,5 +7,11 @@
 - include_tasks: el-8.yml
   when: ansible_os_family == 'RedHat' and ansible_distribution_major_version == '8'
 
+# Keep this separate from el-8.yml, which switch_playbook.sh replaces on lite images.
+- include_tasks: el-9.yml
+  vars:
+    ol9_ldap_host: "{{ (openldap_host | default('controller.cluster')) if 'compute' in group_names else 'controller' }}"
+  when: ansible_distribution == 'OracleLinux' and ansible_distribution_major_version == '9'
+
 - include_tasks: debian.yml
   when: ansible_distribution == 'Ubuntu'

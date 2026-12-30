@@ -32,17 +32,13 @@
     group: ubuntu
     recurse: yes
 
-- name: Generate openldap root password
-  set_fact:
-    tmp_pwd: "{{ lookup('password',
-                          '/etc/opt/oci-hpc/passwords/openldap/root.txt
-                           chars=ascii_letters,digits,hexdigits') }}"
-
-- name: Get openldap root password
-  set_fact:
-    openldap_root_pwd: "{{ lookup('password',
-                          '/etc/opt/oci-hpc//passwords/openldap/root.txt
-                           chars=ascii_letters,digits,hexdigits') }}"
+- name: Prepare the manager password without a trailing newline
+  copy:
+    content: "{{ lookup('password', '/etc/opt/oci-hpc/passwords/openldap/root.txt chars=ascii_letters,digits,hexdigits') }}"
+    dest: "{{ ldap_runtime.path }}/bind"
+    mode: '0600'
+  no_log: true
+  diff: false
 
 - name: Install the openldap and required Packages for Ubuntu
   vars: 
@@ -53,7 +49,8 @@
     name: safe_yum
 
 - name: Hash OpenLDAP root password
-  command: slappasswd -h {SSHA} -s {{ openldap_root_pwd }}
+  command: slappasswd -h {SSHA} -T {{ ldap_runtime.path }}/bind
+  no_log: true
   register: openldap_root_pwd_hash
   changed_when: false
 
@@ -159,39 +156,43 @@
       when: ansible_distribution_version is version('22.04', '>=')
 
     - name: Render OpenLDAP configuration - config
+      no_log: true
+      diff: false
       template:
         src: '{{ item }}.j2'
-        dest: '/tmp/{{ item }}'
+        dest: "{{ ldap_runtime.path }}/{{ item }}"
       with_items:
         - config.ldif
       changed_when: false
 
     - name: Render OpenLDAP configuration - local
+      no_log: true
+      diff: false
       template:
         src: 'debian_local.ldif.j2'
-        dest: '/tmp/local.ldif'
+        dest: "{{ ldap_runtime.path }}/local.ldif"
       changed_when: false
 
     - name: Copy OpenLDAP overlay configurations - ppolicy
       copy:
         src: 'debian_ppolicy.ldif'
-        dest: '/tmp/ppolicy.ldif'
+        dest: "{{ ldap_runtime.path }}/ppolicy.ldif"
     
     - name: Copy OpenLDAP overlay configurations - memberof
       copy:
         src: 'debian_memberof.ldif'
-        dest: '/tmp/memberof.ldif'
+        dest: "{{ ldap_runtime.path }}/memberof.ldif"
 
     - name: Load OpenLDAP global configuration
-      command: ldapmodify -c -Y EXTERNAL -H ldapi:/// -Q -f /tmp/config.ldif
+      command: ldapmodify -c -Y EXTERNAL -H ldapi:/// -Q -f {{ ldap_runtime.path }}/config.ldif
       args:
         creates: '/etc/ldap/slapd.d/cn=config.ldif'
       notify: restart openldap
 
     - name: Load OpenLDAP local configuration 20.04
-      command: ldapmodify -c -Y EXTERNAL -H ldapi:/// -Q -f /tmp/{{ item }}
+      command: ldapmodify -c -Y EXTERNAL -H ldapi:/// -Q -f {{ ldap_runtime.path }}/{{ item }}
       args:
-        creates: '/etc/ldap/slapd.d/cn=config/olcDatabase={?}mdb/olcOverlay={0}memberof.ldif'
+        creates: '/etc/ldap/slapd.d/cn=config/olcDatabase={?}mdb/olcOverlay={*}memberof.ldif'
       register: result
       failed_when: ( result.rc not in [ 0, 20 ] )
       with_items:
@@ -203,9 +204,9 @@
       notify: restart openldap
 
     - name: Load OpenLDAP local configuration 22.04
-      command: ldapmodify -c -Y EXTERNAL -H ldapi:/// -Q -f /tmp/{{ item }}
+      command: ldapmodify -c -Y EXTERNAL -H ldapi:/// -Q -f {{ ldap_runtime.path }}/{{ item }}
       args:
-        creates: '/etc/ldap/slapd.d/cn=config/olcDatabase={?}mdb/olcOverlay={0}memberof.ldif'
+        creates: '/etc/ldap/slapd.d/cn=config/olcDatabase={?}mdb/olcOverlay={*}memberof.ldif'
       register: result
       failed_when: ( result.rc not in [ 0, 20 ] )
       with_items:
@@ -215,17 +216,13 @@
       when: ansible_distribution_version is version('22.04', '>=')
       notify: restart openldap
 
-    - name: Check local schemas
-      command: 'ldapsearch -H ldapi:// -Y EXTERNAL -b "dc=local" "cn=pwdDefaultPolicy,ou=Policies,dc=local"'
-      register: ldapsearch
-      failed_when: false
-      changed_when: false
+    - name: Reload a reissued controller certificate before LDAP access
+      service:
+        name: slapd
+        state: restarted
+      when: ldap_cert_signed is defined and ldap_cert_signed is changed
 
-    - name: Load OpenLDAP local schema
-      command: >
-        ldapadd -x -H ldaps:// -D "cn=manager,dc=local" -w {{ openldap_root_pwd }}
-                             -f /etc/ldap/schema/local_schema.ldif
-      ignore_errors: "yes"
-      when: ldapsearch.rc == 32
+    - name: Initialize missing LDAP entries and verify the password policy
+      include_tasks: initialize.yml
 
 - meta: flush_handlers

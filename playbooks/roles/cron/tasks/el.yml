@@ -12,7 +12,7 @@
     name: slurm autoscaling disable resize
     minute: "*"
     user: '{{ ansible_user }}'
-    job: "/opt/oci-hpc/autoscaling/crontab/autoscale_slurm_disable-resize.sh >> /opt/oci-hpc/logs/crontab_slurm_`date '+\\%Y\\%m\\%d'`.log 2>&1"
+    job: "{{ 'PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin ' if ansible_distribution_major_version == '9' else '' }}/opt/oci-hpc/autoscaling/crontab/autoscale_slurm_disable-resize.sh >> /opt/oci-hpc/logs/crontab_slurm_`date '+\\%Y\\%m\\%d'`.log 2>&1"
   when: autoscaling | bool
 
 - name: Create a slurm monitoring cron file under /etc/cron.d

@@ -22,6 +22,7 @@ CLUSTER_CLI_PATH = os.path.join(
 def load_cluster_cli():
     fake_ldap3 = types.ModuleType("ldap3")
     fake_ldap3.MODIFY_ADD = "MODIFY_ADD"
+    fake_ldap3.Tls = mock.Mock()
     fake_ldap3.Server = mock.Mock()
     fake_ldap3.Connection = mock.Mock()
 

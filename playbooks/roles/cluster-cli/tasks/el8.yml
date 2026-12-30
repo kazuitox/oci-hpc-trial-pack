@@ -5,7 +5,7 @@
     package_name: 
       - python3-click
       - python3-ldap
-    package_repo: "ol8_developer_EPEL,ol8_appstream"
+    package_repo: "ol{{ ansible_distribution_major_version }}_developer_EPEL,ol{{ ansible_distribution_major_version }}_appstream"
   include_role: 
     name: safe_yum
 

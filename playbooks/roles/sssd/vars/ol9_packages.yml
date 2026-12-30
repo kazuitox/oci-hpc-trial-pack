@@ -1,0 +1,7 @@
+---
+sssd_ol9_packages:
+  - sssd
+  - sssd-ldap
+  - authselect
+  - oddjob-mkhomedir
+  - openldap-clients

@@ -1,21 +1,50 @@
 #!/usr/bin/env bash
 # ------------------------------------------------------------
 # Switch playbook variant: normal <-> lite  (absolute paths)
-# Usage: ./switch_playbook.sh lite    # to lite
-#        ./switch_playbook.sh normal  # to normal
+# Usage: bash switch_playbook.sh lite
+#        bash switch_playbook.sh normal
+#        bash switch_playbook.sh image-ol9 INVENTORY [ANSIBLE_OPTIONS...]
 # ------------------------------------------------------------
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 [lite|normal]" >&2
+  echo "Usage: $0 {lite|normal|image-ol9 INVENTORY [ANSIBLE_OPTIONS...]}" >&2
   exit 1
 }
+
+BASE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../playbooks" && pwd)"
+
+if [[ "${1:-}" == image-ol9 ]]; then
+  [[ $# -ge 2 ]] || usage
+  inventory="$2"
+  shift 2
+  if [[ ! -f "$inventory" || ! -r "$inventory" ]]; then
+    printf 'Image builder inventory file not found or unreadable: %s\n' "$inventory" >&2
+    exit 1
+  fi
+
+  playbook="$BASE_DIR/build_lite_image_ol9.yml"
+  for option in "$@"; do
+    case "$option" in
+      --syntax-check|--list-tasks|--list-tags|--help|--version)
+        exec ansible-playbook -i "$inventory" "$playbook" "$@"
+        ;;
+    esac
+  done
+
+  # Check the resolved hosts, including any --limit, before running tasks.
+  host_list="$(ANSIBLE_NOCOLOR=1 ansible-playbook -i "$inventory" "$playbook" "$@" --list-hosts)"
+  if ! grep -Eq '^[[:space:]]*hosts \(1\):[[:space:]]*$' <<<"$host_list"; then
+    printf 'The [image_builder] group must select exactly one host: %s\n' "$inventory" >&2
+    exit 1
+  fi
+
+  exec ansible-playbook -i "$inventory" "$playbook" "$@"
+fi
 
 [[ $# -eq 1 ]] || usage
 mode="$1"
 [[ "$mode" == "lite" || "$mode" == "normal" ]] || usage
-
-BASE_DIR="/opt/oci-hpc/playbooks"
 
 # normal_file:lite_file pairs (absolute paths)
 declare -a PAIRS=(

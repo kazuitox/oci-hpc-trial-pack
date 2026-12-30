@@ -1,10 +1,14 @@
 locals {
 //  listing_number = split(".", var.marketplace_listing)[0]
     mp_listing_id = local.effective_use_marketplace_image ? substr(var.marketplace_listing,0,3) == "HPC" ? var.marketplace_listing_id_HPC : var.marketplace_listing_id_GPU : ""
-    mp_controller_listing_id = local.effective_use_marketplace_image_controller ?  substr(var.marketplace_listing_controller,0,3) == "HPC" ? var.marketplace_listing_id_HPC : var.marketplace_listing_id_GPU : ""
+    # Ignore a hidden ADVANCED OL9 selection when switching back to SIMPLE.
+    controller_listing = local.use_ol9_controller ? "HPC_OL9" : (
+      local.simple_mode && var.marketplace_listing_controller == "HPC_OL9" ? "HPC_OL8" : var.marketplace_listing_controller
+    )
+    mp_controller_listing_id = local.effective_use_marketplace_image_controller ?  substr(local.controller_listing,0,3) == "HPC" ? var.marketplace_listing_id_HPC : var.marketplace_listing_id_GPU : ""
     mp_login_listing_id = var.use_marketplace_image_login ? substr(var.marketplace_listing_login,0,3) == "HPC" ? var.marketplace_listing_id_HPC : var.marketplace_listing_id_GPU : ""
     mp_version_id = var.marketplace_version_id[var.marketplace_listing]
-    mp_controller_version_id = var.marketplace_version_id[var.marketplace_listing_controller]
+    mp_controller_version_id = var.marketplace_version_id[local.controller_listing]
     mp_login_version_id = var.marketplace_version_id[var.marketplace_listing_login]
 }
 

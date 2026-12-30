@@ -64,15 +64,15 @@
 
     - name: Enable EPEL release
       ansible.builtin.dnf:
-        name: epel-release
+        name: "{{ 'oracle-epel-release-el9' if ansible_distribution_major_version == '9' else 'epel-release' }}"
         state: present
 
     - name: Enable required Oracle Linux repos (yum-config-manager)
-      ansible.builtin.command: "yum-config-manager --enable {{ item }}"
+      ansible.builtin.command: "{{ 'dnf config-manager' if ansible_distribution_major_version == '9' else 'yum-config-manager' }} --enable {{ item }}"
       changed_when: true
       loop:
-        - ol8_codeready_builder
-        - ol8_developer_EPEL
+        - "ol{{ ansible_distribution_major_version }}_codeready_builder"
+        - "ol{{ ansible_distribution_major_version }}_developer_EPEL"
 
     - name: Enable module ruby:3.3
       ansible.builtin.command: "dnf -y module enable ruby:3.3"
@@ -98,25 +98,55 @@
 
     - name: Import Open OnDemand repository signing key
       ansible.builtin.rpm_key:
-        key: https://yum.osc.edu/ondemand/RPM-GPG-KEY-ondemand
+        key: "https://yum.osc.edu/ondemand/RPM-GPG-KEY-ondemand{{ '-SHA512' if ansible_distribution_major_version | string == '9' else '' }}"
         state: present
 
     - name: Install Open OnDemand repo release rpm
       ansible.builtin.dnf:
-        name: "https://yum.osc.edu/ondemand/4.2/ondemand-release-web-4.2-1.el8.noarch.rpm"
+        name: "https://yum.osc.edu/ondemand/4.2/ondemand-release-web-4.2-1.el{{ ansible_distribution_major_version }}.noarch.rpm"
         state: present
 
     - name: Install Open OnDemand Dex login packages
       ansible.builtin.dnf:
         name:
-          - ondemand-4.2.5-1.el8
-          - ondemand-dex-2.45.1-1.el8
+          - "ondemand-4.2.5-1.el{{ ansible_distribution_major_version }}"
+          - "ondemand-dex-2.45.1-1.el{{ ansible_distribution_major_version }}"
           - mod_auth_openidc
           - httpd-tools
           - mod_authnz_pam
         state: present
         update_cache: true
       register: ood_package_install
+
+    - name: OpenOnDemand | Configure the EL9 SELinux policy before starting Apache
+      when:
+        - ansible_distribution_major_version | string == '9'
+        - ansible_selinux.status | default('disabled') == 'enabled'
+      block:
+        - name: Install the matching Open OnDemand SELinux policy
+          ansible.builtin.dnf:
+            name: ondemand-selinux-4.2.5-1.el9
+            state: present
+
+        - name: Allow Open OnDemand to use Slurm and MUNGE
+          ansible.posix.seboolean:
+            name: ondemand_use_slurm
+            state: true
+            persistent: true
+          when: slurm | default(false) | bool
+
+        # The Controller can itself export a local /home to the compute nodes.
+        - name: Identify the filesystem backing the Controller home directories
+          ansible.builtin.command: findmnt -n -o FSTYPE --target /home
+          changed_when: false
+          register: ood_home_fs
+
+        - name: Allow Open OnDemand to manage local home directories
+          ansible.posix.seboolean:
+            name: ondemand_manage_user_home_dir
+            state: true
+            persistent: true
+          when: ood_home_fs.stdout | trim in ['xfs', 'ext4', 'btrfs']
 
     - name: Enable and start httpd
       ansible.builtin.service:
@@ -428,16 +458,6 @@
       delay: 2
       until: httpd_active.stdout.strip() == "active"
       changed_when: false
-
-    - name: OpenOnDemand | Add node routing settings to ood_portal.yml
-      ansible.builtin.blockinfile:
-        path: /etc/ood/config/ood_portal.yml
-        marker: "# {mark} ANSIBLE MANAGED BLOCK FOR OOD NODE ROUTING"
-        insertafter: EOF
-        block: |
-          host_regex: '{{ ood_host_regex }}'
-          node_uri: '/node'
-          rnode_uri: '/rnode'
 
     - name: OpenOnDemand | Update bc_desktop submit.yml.erb
       ansible.builtin.copy:

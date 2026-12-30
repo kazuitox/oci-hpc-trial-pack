@@ -26,6 +26,69 @@ spec.loader.exec_module(secret)
 
 
 class OpenOnDemandUpgradeTests(unittest.TestCase):
+    def test_el_node_routes_are_only_defined_by_the_portal_template(self):
+        portal = (ROLE / "templates/ood_portal.yml.j2").read_text()
+        tasks = (ROLE / "tasks/el8.yml").read_text()
+        self.assertIn("src: ood_portal.yml.j2", tasks)
+        for name in ("host_regex", "node_uri", "rnode_uri"):
+            self.assertEqual(sum(line.startswith(name + ":") for line in portal.splitlines()), 1)
+            self.assertFalse(any(line.strip().startswith(name + ":") for line in tasks.splitlines()))
+
+    def test_el_repository_key_and_release_match_os(self):
+        tasks = yaml.safe_load((ROLE / "tasks/el8.yml").read_text())[0]["block"]
+        key, = [t for t in tasks if "ansible.builtin.rpm_key" in t]
+        release, = [t for t in tasks if "ondemand-release-web" in str(t)]
+        packages = next(t for t in tasks if t.get("register") == "ood_package_install")
+        self.assertLess(tasks.index(key), tasks.index(release))
+        self.assertLess(tasks.index(release), tasks.index(packages))
+        self.assertEqual(key["ansible.builtin.rpm_key"]["state"], "present")
+        self.assertNotIn("ignore_errors", key)
+        for task in (release, packages):
+            self.assertFalse(task["ansible.builtin.dnf"].get("disable_gpg_check", False))
+        for major, suffix in (("8", ""), ("9", "-SHA512"), (9, "-SHA512")):
+            with self.subTest(major=major):
+                args = {"ansible_distribution_major_version": major}
+                url = jinja2.Template(key["ansible.builtin.rpm_key"]["key"]).render(args)
+                self.assertEqual(url, "https://yum.osc.edu/ondemand/RPM-GPG-KEY-ondemand" + suffix)
+                rpm = jinja2.Template(release["ansible.builtin.dnf"]["name"]).render(args)
+                self.assertEqual(rpm, "https://yum.osc.edu/ondemand/4.2/"
+                                 f"ondemand-release-web-4.2-1.el{major}.noarch.rpm")
+
+    def test_el9_selinux_policy_scope_and_order(self):
+        tasks = yaml.safe_load((ROLE / "tasks/el8.yml").read_text())[0]["block"]
+        policy, = [t for t in tasks if "ondemand_use_slurm" in str(t)]
+        package = next(t for t in tasks if t.get("register") == "ood_package_install")
+        httpd = next(t for t in tasks if t.get("ansible.builtin.service", {}).get("name") == "httpd")
+        self.assertLess(tasks.index(package), tasks.index(policy))
+        self.assertLess(tasks.index(policy), tasks.index(httpd))
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        for major, status, expected in (("9", "enabled", True), ("9", "disabled", False),
+                                        ("8", "enabled", False), ("9", None, False)):
+            facts = {"ansible_distribution_major_version": major,
+                     "ansible_selinux": {"status": status} if status else {}}
+            self.assertEqual(all(env.compile_expression(c)(**facts) for c in policy["when"]), expected)
+        self.assertEqual(policy["block"][0]["ansible.builtin.dnf"]["name"],
+                         "ondemand-selinux-4.2.5-1.el9")
+
+    def test_el9_selinux_slurm_and_local_home_only_when_needed(self):
+        tasks = yaml.safe_load((ROLE / "tasks/el8.yml").read_text())[0]["block"]
+        policy, = [t for t in tasks if "ondemand_use_slurm" in str(t)]
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        env.filters["bool"] = lambda value: str(value).lower() == "true"
+        for fs, slurm, expected in (("nfs4", "true", ["ondemand_use_slurm"]),
+                                    ("nfs", "false", []),
+                                    ("xfs", True, ["ondemand_use_slurm", "ondemand_manage_user_home_dir"]),
+                                    ("ext4", False, ["ondemand_manage_user_home_dir"])):
+            applied = []
+            for task in policy["block"]:
+                if "ansible.posix.seboolean" not in task:
+                    continue
+                setting = task["ansible.posix.seboolean"]
+                self.assertTrue(setting["state"] and setting["persistent"])
+                if env.compile_expression(task["when"])(slurm=slurm, ood_home_fs={"stdout": fs}):
+                    applied.append(setting["name"])
+            self.assertEqual(applied, expected)
+
     def run_nodejs_tasks(self, listing, returncode=0):
         ansible = shutil.which("ansible-playbook")
         if not ansible:
@@ -209,8 +272,11 @@ class OpenOnDemandUpgradeTests(unittest.TestCase):
                 tasks = yaml.safe_load(text)[0]["block"]
                 install = next(task for task in tasks if task.get("register") == "ood_package_install")
                 module = install.get("ansible.builtin.dnf", install.get("ansible.builtin.apt"))
-                self.assertIn(package, module["name"])
-                self.assertIn(dex, module["name"])
+                for major in (["8", "9"] if os == "el8" else ["24"]):
+                    packages = [item.replace("{{ ansible_distribution_major_version }}", major)
+                                for item in module["name"]]
+                    self.assertIn(package.replace(".el8", ".el" + major), packages)
+                    self.assertIn(dex.replace(".el8", ".el" + major), packages)
                 self.assertNotIn("/ondemand/4.0/", text)
                 self.assertNotIn("ExecStartPre=-", text)
                 self.assertNotIn("ExecReload=-", text)

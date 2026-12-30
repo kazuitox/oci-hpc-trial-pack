@@ -35,17 +35,13 @@
         disable_gpg_check: true
   when: ansible_distribution_major_version == '8'
 
-- name: Generate openldap root password 
-  set_fact:
-    tmp_pwd: "{{ lookup('password',
-                          '/etc/opt/oci-hpc/passwords/openldap/root.txt
-                           chars=ascii_letters,digits,hexdigits') }}"
-
-- name: Get openldap root password 
-  set_fact:
-    openldap_root_pwd: "{{ lookup('password',
-                          '/etc/opt/oci-hpc//passwords/openldap/root.txt
-                           chars=ascii_letters,digits,hexdigits') }}"
+- name: Prepare the manager password without a trailing newline
+  copy:
+    content: "{{ lookup('password', '/etc/opt/oci-hpc/passwords/openldap/root.txt chars=ascii_letters,digits,hexdigits') }}"
+    dest: "{{ ldap_runtime.path }}/bind"
+    mode: '0600'
+  no_log: true
+  diff: false
 
 - name: Install OpenLDAP packages ol7
   vars: 
@@ -68,6 +64,21 @@
         mode: 0644
   when: ansible_distribution_major_version == '8'
 
+- name: Configure Oracle Linux 9 OpenLDAP from Oracle EPEL
+  when: ansible_distribution_major_version == '9'
+  block:
+    - ansible.builtin.dnf:
+        name: [openldap-servers, openldap-clients, rsync, python3-ldap, python3-click]
+        state: present
+    - file:
+        path: /etc/openldap/certs
+        state: directory
+        mode: '0755'
+    - lineinfile:
+        path: /etc/openldap/ldap.conf
+        regexp: '^TLS_REQSAN\s+'
+        line: TLS_REQSAN demand
+
 - name: Selinux fcontext on files
   sefcontext:
     target: "{{ openldap_server_conf_path }}(/.*)?"
@@ -75,13 +86,15 @@
   when: ansible_selinux.status == "enabled"
 
 - name: Hash OpenLDAP root password
-  command: slappasswd -h {SSHA} -s {{ openldap_root_pwd }}
+  command: slappasswd -h {SSHA} -T {{ ldap_runtime.path }}/bind
+  no_log: true
   register: openldap_root_pwd_hash
   changed_when: false
 
 - name: Adjust OpenLDAP server TLS configuration
   lineinfile:
     path: '{{ openldap_server_defaults_file }}'
+    create: true
     regexp: '^SLAPD_URLS='
     line: 'SLAPD_URLS="{{ openldap_endpoints }}"'
 
@@ -160,70 +173,93 @@
       command: ldapadd -c -Y EXTERNAL -H ldapi:/// -Q -f /etc/openldap/schema/{{ item }}.ldif
       args:
         creates: '/etc/openldap/slapd.d/cn=config/cn=schema/cn={?}{{ item }}.ldif'
-      with_items: '{{ openldap_schemas }}'
+      with_items: "{{ openldap_schemas | reject('equalto', 'ppolicy') | list if ansible_distribution_major_version == '9' else openldap_schemas }}"
 
     - block:
         - name: Render OpenLDAP configuration - config ol7
+          no_log: true
+          diff: false
           template:
             src: '{{ item }}.j2'
-            dest: '/tmp/{{ item }}'
+            dest: "{{ ldap_runtime.path }}/{{ item }}"
           with_items:
             - config.ldif
           changed_when: false
 
         - name: Render OpenLDAP configuration - local
+          no_log: true
+          diff: false
           template:
             src: 'el_local.ldif.j2'
-            dest: '/tmp/local.ldif'
+            dest: "{{ ldap_runtime.path }}/local.ldif"
           changed_when: false
 
         - name: Copy OpenLDAP overlay configurations - ppolicy
           copy:
             src: 'el_ppolicy.ldif'
-            dest: '/tmp/ppolicy.ldif' 
+            dest: "{{ ldap_runtime.path }}/ppolicy.ldif"
         
         - name: Copy OpenLDAP overlay configurations - memberof
           copy:
             src: 'el_memberof.ldif'
-            dest: '/tmp/memberof.ldif'
+            dest: "{{ ldap_runtime.path }}/memberof.ldif"
       when: ansible_distribution_major_version == '7' 
 
+    - name: Discover the packaged OL9 MDB database and module configuration
+      when: ansible_distribution_major_version == '9'
+      block:
+        - command: ldapsearch -LLL -Q -Y EXTERNAL -H ldapi:/// -b cn=config -s one '(objectClass=olcMdbConfig)' dn
+          register: ldap_mdb
+          changed_when: false
+        - command: ldapsearch -LLL -Q -Y EXTERNAL -H ldapi:/// -b cn=config -s one '(objectClass=olcModuleList)' dn
+          register: ldap_modules
+          changed_when: false
+        - set_fact:
+            mdb_dns: "{{ ldap_mdb.stdout_lines | select('match', '^dn: olcDatabase=') | list }}"
+        - assert:
+            that: mdb_dns | length == 1
+
     - block:
-        - name: Render OpenLDAP configuration - config ol8
+        - name: Render OpenLDAP configuration - config ol8/ol9
+          no_log: true
+          diff: false
           template:
             src: '{{ item }}.j2'
-            dest: '/tmp/{{ item }}'
+            dest: "{{ ldap_runtime.path }}/{{ item }}"
           with_items:
             - config.ldif
           changed_when: false
 
         - name: Render OpenLDAP configuration - local
+          no_log: true
+          diff: false
           template:
             src: 'el_local_ol8.ldif.j2'
-            dest: /tmp/local.ldif
+            dest: "{{ ldap_runtime.path }}/local.ldif"
           changed_when: false
 
         - name: Copy OpenLDAP overlay configurations - ppolicy
           copy:
             src: 'el_ppolicy_ol8.ldif'
-            dest: /tmp/ppolicy.ldif
+            dest: "{{ ldap_runtime.path }}/ppolicy.ldif"
+          when: ansible_distribution_major_version == '8'
         
         - name: Copy OpenLDAP overlay configurations - memberof
           copy:
-            src: 'el_memberof_ol8.ldif'
-            dest: /tmp/memberof.ldif
-      when: ansible_distribution_major_version == '8'
+            content: "{{ lookup('file', 'el_memberof_ol8.ldif') | replace('olcDatabase={2}mdb,cn=config', (mdb_dns[0][4:] if ansible_distribution_major_version == '9' else 'olcDatabase={2}mdb,cn=config')) }}"
+            dest: "{{ ldap_runtime.path }}/memberof.ldif"
+      when: ansible_distribution_major_version in ['8', '9']
 
     - name: Load OpenLDAP global configuration
-      command: ldapmodify -c -Y EXTERNAL -H ldapi:/// -Q -f /tmp/config.ldif
+      command: ldapmodify -c -Y EXTERNAL -H ldapi:/// -Q -f {{ ldap_runtime.path }}/config.ldif
       args:
         creates: '/etc/openldap/slapd.d/cn=config.ldif'
       notify: restart openldap
 
     - name: Load OpenLDAP local configuration ol7
-      command: ldapmodify -c -Y EXTERNAL -H ldapi:/// -Q -f /tmp/{{ item }}
+      command: ldapmodify -c -Y EXTERNAL -H ldapi:/// -Q -f {{ ldap_runtime.path }}/{{ item }}
       args:
-        creates: '/etc/openldap/slapd.d/cn=config/olcDatabase={?}hdb/olcOverlay={0}memberof.ldif'
+        creates: '/etc/openldap/slapd.d/cn=config/olcDatabase={?}hdb/olcOverlay={*}memberof.ldif'
       with_items:
         - config.ldif
         - local.ldif
@@ -237,30 +273,20 @@
         name: slapd
         state: restarted
         enabled: yes
-      when: ansible_distribution_major_version == '8'
+      when: ansible_distribution_major_version in ['8', '9']
 
-    - name: Load OpenLDAP local configuration ol8
-      command: ldapmodify -c -Y EXTERNAL -H ldapi:/// -Q -f /tmp/{{ item }}
+    - name: Load OpenLDAP local configuration ol8/ol9
+      command: ldapmodify -c -Y EXTERNAL -H ldapi:/// -Q -f {{ ldap_runtime.path }}/{{ item }}
       args:
-        creates: '/etc/openldap/slapd.d/cn=config/olcDatabase={?}mdb/olcOverlay={0}memberof.ldif'
+        creates: '/etc/openldap/slapd.d/cn=config/olcDatabase={?}mdb/olcOverlay={*}memberof.ldif'
       with_items:
         - config.ldif
         - local.ldif
         - memberof.ldif
       notify: restart openldap
-      when: ansible_distribution_major_version == '8'
+      when: ansible_distribution_major_version in ['8', '9']
 
-    - name: Check local schemas
-      command: 'ldapsearch -H ldapi:// -Y EXTERNAL -b "dc=local" "cn=pwdDefaultPolicy,ou=Policies,dc=local"'
-      register: ldapsearch
-      failed_when: false
-      changed_when: false
-
-    - name: Load OpenLDAP local schema
-      command: >
-        ldapadd -x -H ldaps:// -D "cn=manager,dc=local" -w {{ openldap_root_pwd }}
-                             -f /etc/openldap/schema/local_schema.ldif
-      ignore_errors: "yes"
-      when: ldapsearch.rc == 32
+    - name: Initialize missing LDAP entries and verify the password policy
+      include_tasks: initialize.yml
 
 - meta: flush_handlers
