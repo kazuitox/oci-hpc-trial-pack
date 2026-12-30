@@ -1,6 +1,9 @@
 {% for item in groups['controller'] %}
 {% set short_name = hostvars[item]['ansible_fqdn'].split('.') %}
-{{ hostvars[item]['ansible_host'] }}  {{ hostvars[item]['ansible_fqdn'] }} {{ short_name[0] }} controller 
+{{ hostvars[item]['ansible_host'] }}  {{ hostvars[item]['ansible_fqdn'] }} {{ short_name[0] }} controller
+{% if hostvars[item]['ansible_fqdn'] != 'controller.cluster' %}
+{{ hostvars[item]['ansible_host'] }} controller.cluster
+{% endif %}
 {% endfor %}
 {% for item in groups['slurm_backup'] %}
 {% set short_name = hostvars[item]['ansible_fqdn'].split('.') %}

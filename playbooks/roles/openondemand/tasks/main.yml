@@ -1,19 +1,19 @@
 ---
-- name: OpenOnDemand | include EL8 Slurm vars
+- name: OpenOnDemand | include EL Slurm vars
   include_vars: /opt/oci-hpc/playbooks/roles/slurm/vars/el_vars.yml
   when:
     - use_ood | default(false) | bool
     - ansible_os_family == 'RedHat'
     - ansible_distribution == 'OracleLinux'
-    - ansible_distribution_major_version | string == '8'
+    - ansible_distribution_major_version | string in ['8', '9']
 
-- name: OpenOnDemand | include EL8 tasks (Oracle Linux 8)
+- name: OpenOnDemand | include EL tasks (Oracle Linux 8 and 9)
   include_tasks: el8.yml
   when:
     - use_ood | default(false) | bool
     - ansible_os_family == 'RedHat'
     - ansible_distribution == 'OracleLinux'
-    - ansible_distribution_major_version | string == '8'
+    - ansible_distribution_major_version | string in ['8', '9']
 
 - name: OpenOnDemand | include Ubuntu Slurm vars
   include_vars: /opt/oci-hpc/playbooks/roles/slurm/vars/ubuntu_vars.yml

@@ -54,6 +54,7 @@
         src: 'san.conf.j2'
         dest: '{{ ssl_cert_path }}/san.conf'
         mode: '0660'
+      register: ldap_san_config
 
     - name: Create a certificate request for controller
       command: >
@@ -77,7 +78,9 @@
           -extfile '{{ ssl_cert_path }}/san.conf'
           -set_serial {{ ssl_cert_serial }}
       args:
-        creates: '{{ ssl_cert_path }}/{{ ssl_cert_fqdn }}.crt'
+        # Re-sign the existing CSR with the updated SANs, preserving the CA and key.
+        creates: "{{ omit if ldap_san_config.changed else ssl_cert_path ~ '/' ~ ssl_cert_fqdn ~ '.crt' }}"
+      register: ldap_cert_signed
 
     - name: Restrict access permissions to the private keys
       file:

@@ -8,8 +8,8 @@ locals {
       username                 = "opc"
     }
     OracleLinux9 = {
-      source_uri               = "https://objectstorage.ap-tokyo-1.oraclecloud.com/p/kN-Pq1CzYf71Uj6y_E0nEjnZYF8Btl6Js1jFHJ3DuRFHeWeZI5-Sp508lgMyyAzZ/n/idqcucnenh88/b/kazuito-bucket/o/Oracle-Linux-9.8-2026.11.20-0-KERNEL-RHCK-DOCA-OFED-3.5.0-2026.12.10-0_hpc-trial-pack-compute-image-v1.0.oci"
-      display_name             = "Oracle-Linux-9.8-2026.11.20-0-KERNEL-RHCK-DOCA-OFED-3.5.0-2026.12.10-0_hpc-trial-pack-compute-image-v1.0"
+      source_uri               = "https://objectstorage.ap-tokyo-1.oraclecloud.com/p/I83OD0IRF-lt4G_GII9j3zjs5Ox-YwG5OMXr3bVXBizyWwIQ6YNIuTwO1ZYzuMcy/n/idqcucnenh88/b/kazuito-bucket/o/Oracle-Linux-9.8-2026.11.20-0-KERNEL-RHCK-DOCA-OFED-3.5.0-2026.12.10-0_hpc-trial-pack_compute-image_v1.0.oci"
+      display_name             = "Oracle-Linux-9.8-2026.11.20-0-KERNEL-RHCK-DOCA-OFED-3.5.0-2026.12.10-0_hpc-trial-pack_compute-image_v1.0"
       operating_system         = "Oracle Linux"
       operating_system_version = "9.8"
       username                 = "opc"
@@ -38,7 +38,10 @@ locals {
   use_imported_compute_image           = local.effective_import_compute_image && !local.effective_use_marketplace_image
   use_imported_compute_image_for_controller = local.simple_mode && local.use_imported_compute_image && local.cluster_os_key != "OracleLinux9"
   import_gpgpu_compute_image          = local.simple_mode && local.cluster_os_key == "Ubuntu24.04" && var.import_gpcpu_image_from_object_storage
-  effective_use_marketplace_image_controller = local.use_imported_compute_image_for_controller ? false : var.use_marketplace_image_controller
+  use_ol9_controller = local.simple_mode && local.cluster_os_key == "OracleLinux9" && var.simple_ol9_controller
+  effective_use_marketplace_image_controller = local.use_ol9_controller || (
+    !local.use_imported_compute_image_for_controller && var.use_marketplace_image_controller
+  )
   compute_image_source_uri            = local.simple_mode && local.simple_preinstalled_compute_image ? local.simple_compute_image.source_uri : var.compute_image_source_uri
   compute_image_display_name          = local.simple_mode && local.simple_preinstalled_compute_image ? local.simple_compute_image.display_name : var.compute_image_display_name
   compute_image_operating_system      = local.simple_mode && local.simple_preinstalled_compute_image ? local.simple_compute_image.operating_system : var.compute_image_operating_system

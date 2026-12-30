@@ -35,3 +35,39 @@
         slurm_repos: "ol8_developer_EPEL,ol8_codeready_builder"
       when: ('controller' in group_names) and (not destroy|bool) and (initial| bool)
   when: ansible_distribution_major_version == '8'
+
+- name: Configure Oracle Linux 9 Slurm servers from EL9 RPMs
+  when:
+    - ansible_distribution_major_version == '9'
+    - "'controller' in group_names or 'slurm_backup' in group_names or 'login' in group_names"
+    - initial | bool
+    - not destroy | bool
+  vars:
+    slurm_repos: "ol9_appstream,ol9_codeready_builder,ol9_developer_EPEL"
+    slurm_use_staged_rpms: true
+  block:
+    - name: Stage EL9 packages before installing Slurm
+      ansible.builtin.include_tasks: download_el9.yml
+      when:
+        - "'controller' in group_names"
+        - slurm_ol9_rpm_par_url | default('') | length > 0
+
+    - name: Check local controller RPMs including both daemons
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        get_checksum: false
+      loop: "{{ slurm_common_packages + slurm_server_packages }}"
+      register: controller_rpm
+      failed_when: not (controller_rpm.stat.isreg | default(false))
+      when: "'controller' in group_names"
+
+    - include_tasks: common.yml
+    - include_tasks: server.yml
+      when: "'controller' in group_names"
+    - include_tasks: backup_server.yml
+      when: "'slurm_backup' in group_names"
+    - include_tasks: login.yml
+      when: "'login' in group_names"
+
+- include_tasks: move-topology.yml
+  when: ansible_distribution_major_version == '9' and 'slurm_backup' in group_names and not initial | bool and not destroy | bool

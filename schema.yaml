@@ -23,6 +23,8 @@ variableGroups:
   - ${ad}
   - ${ssh_key}
   - ${cluster_os}
+  - ${simple_ol9_controller}
+  - ${slurm_ol9_rpm_par_url}
   - ${use_preinstalled_compute_image}
   - ${import_gpcpu_image_from_object_storage}
   - ${create_iam_policy_dynamic_group}
@@ -75,7 +77,6 @@ variableGroups:
   - ${controller_boot_volume_size}
   - ${controller_boot_volume_backup}
   - ${controller_object_storage_par}
-  - ${slurm_ol9_rpm_par_url}
   visible:
     eq:
     - ${ui_mode}
@@ -1001,11 +1002,12 @@ variables:
   marketplace_listing_controller:
     type: enum
     title: Image バージョン
-    description: 使用する Marketplace リスティング
+    description: HPC_OL9 は検証用です。Slurm RPM はスタックに設定した読み取り専用 PAR で取得します。
     required: true
     enum:
     - HPC_OL7
     - HPC_OL8
+    - HPC_OL9
     - GPU_OL8_NV550
     - GPU_OL7_NV550
     - GPU_OL8_NV535
@@ -1509,7 +1511,7 @@ variables:
   cluster_os:
     type: enum
     title: OS
-    description: SIMPLE モードで使用する OS を選択します。Oracle Linux 9 を選択した場合は計算ノードに適用します。Ubuntu 24.04 では必要パッケージがインストール済みの Custom Image を常に使用します。
+    description: SIMPLE モードで使用する OS を選択します。Oracle Linux 9 は既定で計算ノードのみに適用します。Ubuntu 24.04 では必要パッケージがインストール済みの Custom Image を常に使用します。
     required: true
     default: Oracle Linux 8
     enum:
@@ -1520,6 +1522,22 @@ variables:
       eq:
       - ${ui_mode}
       - SIMPLE
+  simple_ol9_controller:
+    type: boolean
+    title: Controller にも Oracle Linux 9 を使用（検証用）
+    description: >-
+      HPC_OL9（Oracle Linux 9.5 Marketplace Image）を使用します。
+      Slurm RPM はスタックに設定した読み取り専用 PAR で取得します。
+      既存の Controller が置換される可能性があるため、新規検証環境でのみ使用してください。
+    default: false
+    visible:
+      and:
+      - eq:
+        - ${ui_mode}
+        - SIMPLE
+      - eq:
+        - ${cluster_os}
+        - Oracle Linux 9
   use_preinstalled_compute_image:
     type: boolean
     title: 必要パッケージがインストール済みの Compute Image を使用
@@ -1905,7 +1923,8 @@ variables:
   slurm_ol9_rpm_par_url:
     type: password
     title: Oracle Linux 9 用 Slurm RPM の読み取り PAR
-    description: 初回デプロイで slurm/ol9/ 配下の RPM を共有ストレージに配置する場合に、/o/ までの PAR URL を指定します。
+    description: スタックに設定済みの OL9 RPM 用 PAR を上書きする場合のみ使用します。
+    visible: false
     sensitive: true
     required: false
   cost_tags_enabled:

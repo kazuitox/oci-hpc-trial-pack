@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import ldap3
+import ssl
 from ldap3 import MODIFY_ADD
 import click
 import grp
@@ -19,6 +20,14 @@ import time
 import uuid
 
 host = 'controller'
+cluster_ca = '/etc/ssl/certs/cluster-ca.crt'
+
+
+def ldap_server():
+  tls = ldap3.Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=cluster_ca)
+  return ldap3.Server(host, use_ssl=True, tls=tls)
+
+
 bind_dn = 'cn=manager,dc=local'
 groups_dn = 'ou=Group,dc=local'
 people_dn = 'ou=People,dc=local'
@@ -94,7 +103,6 @@ with open(lock_path, "a+") as lock_file:
             os.unlink(temporary_path)
 '''
  
-#bind_pass = 'zEEUM6Vrqtfl4hBz0ebF'
 
 with open('/etc/opt/oci-hpc/passwords/openldap/root.txt', 'r') as f: 
   bind_pass = f.read().splitlines()[0]
@@ -1063,7 +1071,7 @@ def find_next_gid():
   search_filter = '(gidNumber=*)'
   attrs = ['*']
 
-  server = ldap3.Server(host, use_ssl=True)
+  server = ldap_server()
   with ldap3.Connection(server, bind_dn, bind_pass, auto_bind=True) as conn:
     conn.search(search_base, search_filter, attributes=attrs)
     for entry in conn.entries:
@@ -1078,7 +1086,7 @@ def find_next_uid():
   search_filter = '(uidNumber=*)'
   attrs = ['*']
 
-  server = ldap3.Server(host, use_ssl=True)
+  server = ldap_server()
   with ldap3.Connection(server, bind_dn, bind_pass, auto_bind=True) as conn:
     conn.search(search_base, search_filter, attributes=attrs)
     if len(conn.entries) == 0: 
@@ -1116,7 +1124,7 @@ def _create_ldap_user(user, password, uid, gid, name, email=None):
   group_required = exists('gid', gid) is False
   user_created = False
   group_created = False
-  server = ldap3.Server(host, use_ssl=True)
+  server = ldap_server()
   with ldap3.Connection(server, bind_dn, bind_pass, auto_bind=True) as conn:
     try:
       added = conn.add(
@@ -1150,7 +1158,7 @@ def _create_ldap_user(user, password, uid, gid, name, email=None):
 
 
 def _delete_ldap_user(user):
-  server = ldap3.Server(host, use_ssl=True)
+  server = ldap_server()
   with ldap3.Connection(server, bind_dn, bind_pass, auto_bind=True) as conn:
     deleted = conn.delete('cn={},{}'.format(user, people_dn))
     _ensure_ldap_success(conn, deleted, "LDAP user '{}' deletion".format(user))
@@ -1159,7 +1167,7 @@ def _delete_ldap_user(user):
 def _rollback_ldap_user(user, group_created=False):
   errors = []
   try:
-    server = ldap3.Server(host, use_ssl=True)
+    server = ldap_server()
     with ldap3.Connection(server, bind_dn, bind_pass, auto_bind=True) as conn:
       if group_created:
         try:
@@ -1221,7 +1229,7 @@ def add(group,user):
   search_filter = '(cn=*)'
   attrs = ['*']
   
-  server = ldap3.Server(host, use_ssl=True)
+  server = ldap_server()
   with ldap3.Connection(server, bind_dn, bind_pass, auto_bind=True) as conn:
     conn.modify("cn={},{}".format(group,search_base), {'member': [(MODIFY_ADD, ["cn={},{}".format(user, people_dn)])]})
 # conn.add('cn={},{}'.format(group,search_base), {'memberUid': user })
@@ -1235,7 +1243,7 @@ def list_groups():
   search_filter = '(cn=*)'
   attrs = ['*']
 
-  server = ldap3.Server(host, use_ssl=True)
+  server = ldap_server()
   with ldap3.Connection(server, bind_dn, bind_pass, auto_bind=True) as conn:
     conn.search(search_base, search_filter, attributes=attrs)
     if len(conn.entries) == 0: 
@@ -1261,7 +1269,7 @@ def create(group, gid):
 
   search_base = groups_dn
 
-  server = ldap3.Server(host, use_ssl=True)
+  server = ldap_server()
   with ldap3.Connection(server, bind_dn, bind_pass, auto_bind=True) as conn:
     conn.add("cn={},{}".format(group, search_base), ['top', 'groupOfMembers', 'posixgroup'], { 'cn': [group], 'gidNumber': [gidNumber] } )
     print(conn.result)
@@ -1271,7 +1279,7 @@ def create(group, gid):
 def delete(group):
   """ delete user """
   search_base = groups_dn
-  server = ldap3.Server(host, use_ssl=True)
+  server = ldap_server()
   with ldap3.Connection(server, bind_dn, bind_pass, auto_bind=True) as conn:
     conn.delete("cn={},{}".format(group, search_base))
 
@@ -1381,7 +1389,7 @@ def list_users():
   search_filter = '(uid=*)'
   attrs = ['cn', 'uid', 'uidNumber', 'gidNumber', 'homeDirectory', 'sn', 'gecos', 'loginShell', 'displayName', 'mail']
 
-  server = ldap3.Server(host, use_ssl=True)
+  server = ldap_server()
   with ldap3.Connection(server, bind_dn, bind_pass, auto_bind=True) as conn:
     conn.search(search_base, search_filter, attributes=attrs)
     if len(conn.entries) == 0: 

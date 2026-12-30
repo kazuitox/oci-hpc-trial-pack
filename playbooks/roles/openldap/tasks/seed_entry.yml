@@ -1,0 +1,27 @@
+---
+- name: Initialize a single LDAP entry
+  vars:
+    ldap_dn: "{{ ldap_record.splitlines()[0][4:] }}"
+    ldap_bind: "-x -H ldaps://{{ 'controller' if ansible_distribution == 'OracleLinux' and ansible_distribution_major_version == '9' else '' }} -D cn=manager,dc=local -y {{ ldap_runtime.path }}/bind"
+  environment: "{{ {'LDAPTLS_REQCERT': 'demand', 'LDAPTLS_CACERT': ssl_ca_cert | default('/etc/ssl/certs/cluster-ca.crt')} if ansible_distribution == 'OracleLinux' and ansible_distribution_major_version == '9' else {} }}"
+  block:
+    - name: Check the exact DN as manager (32 means no such object)
+      command: ldapsearch -LLL {{ ldap_bind }} -s base -b "{{ ldap_dn }}" '(objectClass=*)' dn
+      changed_when: false
+      register: ldap_entry
+      failed_when: >-
+        ldap_entry.rc not in [0, 32] or
+        (ldap_entry.rc == 0 and 'dn: ' not in ldap_entry.stdout)
+
+    - name: Add only the missing entry
+      command:
+        cmd: ldapadd {{ ldap_bind }}
+        stdin: "{{ ldap_record }}"
+      when: ldap_entry.rc == 32
+
+    - name: Confirm the policy DN has the required object class
+      command: ldapsearch -LLL {{ ldap_bind }} -s base -b "{{ ldap_dn }}" '(objectClass=pwdPolicy)' dn
+      when: ldap_dn == 'cn=pwdDefaultPolicy,ou=Policies,dc=local'
+      changed_when: false
+      register: ldap_policy_entry
+      failed_when: "ldap_policy_entry.rc != 0 or 'dn: ' not in ldap_policy_entry.stdout"

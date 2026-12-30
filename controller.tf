@@ -54,6 +54,15 @@ resource "null_resource" "boot_volume_backup_policy" {
 }
 
 resource "oci_core_instance" "controller" {
+  lifecycle {
+    precondition {
+      condition = !var.slurm || !local.effective_use_marketplace_image_controller || local.controller_listing != "HPC_OL9" || (
+        can(regex("^https://[^/]+/.*[/]o/?$", local.effective_ol9_rpm_par_url))
+      )
+      error_message = "Set bundled_ol9_rpm_par_url in variables.tf to the read-only HTTPS PAR URL ending in /o/ before packaging the OL9 stack."
+    }
+  }
+
   depends_on = [
     local.controller_subnet,
     oci_identity_policy.compute_management_autoscaling_policy,
@@ -592,7 +601,7 @@ provisioner "file" {
   }
 
   provisioner "file" {
-    content     = "${var.slurm_ol9_rpm_par_url}\n"
+    content     = "${local.effective_ol9_rpm_par_url}\n"
     destination = "/home/${local.controller_username}/.ssh/slurm_ol9_rpm_par_url"
     connection {
       host        = local.host
@@ -605,10 +614,11 @@ provisioner "file" {
   provisioner "remote-exec" {
     inline = [
       "#!/bin/bash",
+      "export PATH=/usr/local/bin:$PATH",
       "chmod 600 /home/${local.controller_username}/.ssh/cluster.key",
       "cp /home/${local.controller_username}/.ssh/cluster.key /home/${local.controller_username}/.ssh/id_rsa",
       "chmod a+x /opt/oci-hpc/bin/*.sh",
-      "timeout --foreground 60m /opt/oci-hpc/bin/controller.sh",
+      "timeout --foreground 60m /opt/oci-hpc/bin/controller.sh || exit 1",
       "chmod 755 /opt/oci-hpc/autoscaling/crontab/*.sh",
       "chmod 755 /opt/oci-hpc/samples/*.sh",
       "chmod 600 /opt/oci-hpc/autoscaling/credentials/key.pem",

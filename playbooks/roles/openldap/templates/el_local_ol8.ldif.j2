@@ -1,27 +1,40 @@
 # local database configuration
+{% if ansible_distribution_major_version == '9' %}
+{% set database_dn = mdb_dns[0] %}
+{% if not ldap_modules.stdout | trim %}
+dn: cn=module{0},cn=config
+changetype: add
+objectClass: olcModuleList
+cn: module{0}
+olcModulePath: /usr/lib64/openldap
+
+{% endif %}
+{% else %}
+{% set database_dn = 'dn: olcDatabase={2}mdb,cn=config' %}
 dn: cn=module{0},cn=config
 changetype: add
 objectClass: olcModuleList
 cn: module{0}
 olcModuleLoad: back_mdb
 
-dn: olcDatabase={2}mdb,cn=config
+{% endif %}
+{{ database_dn }}
 changetype: modify
 replace: olcSuffix
 olcSuffix: dc=local
 
-dn: olcDatabase={2}mdb,cn=config
+{{ database_dn }}
 changetype: modify
 replace: olcRootDN
 olcRootDN: cn=Manager,dc=local
 
-dn: olcDatabase={2}mdb,cn=config
+{{ database_dn }}
 changetype: modify
 replace: olcRootPW
 olcRootPW: {{ openldap_root_pwd_hash.stdout }}
 
 
-dn: olcDatabase={2}mdb,cn=config
+{{ database_dn }}
 changetype: modify
 replace: olcDbIndex
 olcDbIndex: default eq,sub
@@ -32,7 +45,7 @@ olcDbIndex: givenName eq,sub
 olcDbIndex: sn eq,sub
 olcDbIndex: ou eq
 
-dn: olcDatabase={2}mdb,cn=config
+{{ database_dn }}
 changetype: modify
 replace: olcAccess
 olcAccess: {1}to attrs=userPassword,givenName,sn by self write by anonymous auth by dn.base="cn=manager,dc=local" write by * none

@@ -37,14 +37,13 @@
     line: TLS_CACERT /etc/openldap/certs/cluster-ca.crt
 
 - name: Configure verified LDAPS for OL9 SSSD
-  ansible.builtin.template:
+  template:
     src: sssd.conf.j2
     dest: /etc/sssd/sssd.conf
     owner: root
     group: root
     mode: "0600"
   vars:
-    sssd_ldap_host: "{{ ol9_ldap_host }}"
     sssd_ldap_tls_cacert: /etc/openldap/certs/cluster-ca.crt
     sssd_ldap_tls_reqcert: demand
   register: ol9_ldap_sssd
