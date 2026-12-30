@@ -32,7 +32,7 @@ objectClass: person
 objectClass: top
 cn: pwdDefaultPolicy
 sn: pwdDefaultPolicy
-pwdAttribute: userPassword
+pwdAttribute: 2.5.4.35
 pwdCheckQuality: 1
 pwdMinAge: 0
 pwdMaxAge: 0

@@ -48,6 +48,9 @@ class ActionModule(ActionBase):
             dn = ldif.splitlines()[0][4:]
             if dn in state['entries']:
                 rc = 68
+            elif 'objectClass: pwdPolicy' in ldif and 'pwdAttribute: 2.5.4.35' not in ldif.splitlines():
+                # The OL8 server returned LDAP_INVALID_SYNTAX for the descriptor.
+                rc = 21
             elif state.get('failure') == 'add' or ('pwdPolicy' in ldif and not state['module']):
                 rc = 21
             else:
@@ -120,6 +123,14 @@ class LDAPBootstrap(unittest.TestCase):
         self.assertEqual(sum(cmd.startswith('ldapadd') for cmd, _ in state['commands']), 1)
         done = self.exercise(DNS, module=True, overlay=True, index=2)
         self.assertTrue(all(cmd.startswith('ldapsearch') for cmd, _ in done['commands']))
+
+    def test_ol8_retry_imports_only_the_missing_policy(self):
+        state = self.exercise(DNS[:-1], major='8', module=True)
+        added = [ldif for cmd, ldif in state['commands'] if cmd.startswith('ldapadd')]
+        self.assertEqual(state['entries'], DNS)
+        self.assertEqual(len(added), 1)
+        self.assertIn('pwdAttribute: 2.5.4.35', added[0].splitlines())
+        self.assertFalse(state['overlay'])
 
     def test_missing_entry_with_existing_policy(self):
         state = self.exercise(DNS[:2] + DNS[3:], module=True, overlay=True)

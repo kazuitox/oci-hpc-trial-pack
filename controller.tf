@@ -603,6 +603,18 @@ provisioner "file" {
     }
   }
 
+  # A failed cluster provisioner can retry without rerunning the Controller upload.
+  provisioner "file" {
+    source      = "playbooks/roles/openldap/files/local_schema.ldif"
+    destination = "/opt/oci-hpc/playbooks/roles/openldap/files/local_schema.ldif"
+    connection {
+      host        = local.host
+      type        = "ssh"
+      user        = local.controller_username
+      private_key = tls_private_key.ssh.private_key_pem
+    }
+  }
+
   provisioner "file" {
     content     = "${local.effective_ol9_rpm_par_url}\n"
     destination = "/home/${local.controller_username}/.ssh/slurm_ol9_rpm_par_url"
