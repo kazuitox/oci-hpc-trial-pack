@@ -56,6 +56,10 @@ resource "oci_core_instance_configuration" "instance_pool_configuration" {
         ssh_authorized_keys = file("/home/${var.controller_username}/.ssh/id_rsa.pub")
         user_data           = base64encode(data.template_file.config.rendered)
       }
+      instance_options {
+        # Assurance can deny even display-name updates while IMDSv1 is enabled.
+        are_legacy_imds_endpoints_disabled = true
+      }
       agent_config {
 
         are_all_plugins_disabled = false
