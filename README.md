@@ -165,6 +165,30 @@ OL8 コントローラーの初回デプロイで EL9 の Slurm RPM も取得す
 
 コントローラーが RPM を取得して、OL8 と同じ `download_path/slurm_rpms` に配置します。NFS の既定値では `/nfs/cluster/slurm_rpms` です。OL9 の計算ノードでは、必要なバージョンの Slurm と MUNGE がイメージに入っていれば、そのパッケージを使います。パッケージが不足している場合は共有ディレクトリの RPM をインストールします。手動配置済みの場合は、PAR を空欄のまま使えます。コントローラーで Ansible を直接実行する場合は、実行環境の `SLURM_OL9_RPM_PAR_URL` からも設定できます。
 
+### HPC OL9 の lite 計算ノード用イメージを作成する
+
+Marketplace の HPC Oracle Linux 9 (x86_64) からイメージ作成専用インスタンスを1台起動します。CPU 計算ノード向けのプレイブックは、Slurm、MUNGE、NFS、LDAP クライアント、ローカルストレージ用ツールを導入し、クラスタ用サービスを停止・無効化します。クラスタごとの Slurm 設定、MUNGE キー、NFS マウント、LDAP 接続情報・CA、RDMA 設定はノードの構築時に適用します。
+
+Ansible 実行ホストのローカルディレクトリに、コントローラーと同じバージョンの EL9 x86_64 RPM を用意します。必要な RPM は `slurm`、`slurm-slurmd`、`slurm-libpmi`、`slurm-pam_slurm` です。既存の未署名配布物に対応するため、この4ファイルの署名チェックだけを省略します。信頼できる配布元の RPM を指定してください。クラスタの Slurm バージョンを上書きしている場合は、イメージ作成時にも同じ `slurm_version` を指定してください。
+
+リポジトリのルートに `image-builder.ini` を作成し、`ansible_host` にイメージ作成専用インスタンスの実 IP を指定します。コントローラーから接続する場合は、到達可能なプライベート IP を指定します。
+
+```ini
+[image_builder]
+hpc-ol9-builder ansible_host=192.0.2.10 ansible_user=opc
+```
+
+```bash
+bash bin/switch_playbook.sh image-ol9 ./image-builder.ini \
+  -e ol9_image_slurm_rpm_dir=/nfs/cluster/slurm_rpms --check
+```
+
+`/nfs/cluster/slurm_rpms` は共有 NFS を使う場合の RPM 配置先です。別の場所に置いた場合は、Ansible 実行ホスト上の絶対パスを指定してください。`--check` で対象 OS、既存のクラスタ設定、RPM ファイルを確認できたら、同じコマンドを `--check` を外して実行します。プレイブックが成功したら、イメージ作成用の SSH 鍵や cloud-init のインスタンス状態を OCI のイメージ取得手順に沿って整理してから、専用インスタンスを停止し、Custom Image を取得します。
+
+Resource Manager の ADVANCED モードで Compute の Marketplace Image を無効にし、`import_compute_image_from_object_storage` を有効にします。エクスポート先を `compute_image_source_uri`、新しい表示名を `compute_image_display_name`、元イメージの OL9 バージョンを `compute_image_operating_system_version` に設定します。この構成では初期セットアップの最後にコントローラー上で `switch_playbook.sh lite` が実行されます。
+
+既存コントローラーで手動切替する場合は、この版のスクリプトとプレイブックを配布し、対象キューのイメージを登録した上で `bash /opt/oci-hpc/bin/switch_playbook.sh lite` を実行します。lite はコントローラー全体の切替なので、同じコントローラーの各 Autoscaling キューで、必要パッケージを導入済みのイメージを使用してください。OL9 lite ノードでは、必要な Slurm RPM が不足している場合に構築を停止します。
+
 ### 管理者へのメール通知
 
 Resource Manager の「Autoscaling 管理者メール通知」で「管理者へのメール通知を有効化」を選び、共通の管理者メールアドレスを指定します。この1項目で、自動作成の復旧・作成失敗・連続失敗による停止・残存インスタンス監視の通知が有効になります。同じ OCI Notifications Topic / EMAIL Subscription を使います。残存監視の詳細は [検出ケース・導入・運用手順](docs/autoscaling-instance-monitor.md)を参照してください。

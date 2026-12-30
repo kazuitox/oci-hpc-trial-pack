@@ -1,0 +1,86 @@
+---
+- name: Load the OL9 LDAP client package requirements
+  ansible.builtin.include_vars: ol9_packages.yml
+  when: not (ol9_lite_compute | default(false) | bool)
+
+- name: Install OL9 LDAP client dependencies
+  ansible.builtin.dnf:
+    name: "{{ sssd_ol9_packages }}"
+    state: present
+    lock_timeout: 180
+  when: not (ol9_lite_compute | default(false) | bool)
+
+- name: Resolve the LDAP certificate hostname on the node
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '^\S+\s+{{ ol9_ldap_host | regex_escape }}\s*$'
+    line: "{{ hostvars[groups['controller'][0]]['ansible_host'] }} {{ ol9_ldap_host }}"
+  when: ol9_ldap_host == 'controller.cluster'
+
+- name: Prepare the OL9 LDAP trust directory
+  ansible.builtin.file:
+    path: /etc/openldap/certs
+    state: directory
+    mode: "0755"
+
+- name: Copy the current cluster CA
+  ansible.builtin.copy:
+    src: "{{ ssl_ca_cert }}"
+    dest: /etc/openldap/certs/cluster-ca.crt
+    mode: "0644"
+  register: ol9_ldap_ca
+
+- name: Set the OpenLDAP client trust anchor
+  ansible.builtin.lineinfile:
+    path: /etc/openldap/ldap.conf
+    regexp: '^TLS_CACERT\s+'
+    line: TLS_CACERT /etc/openldap/certs/cluster-ca.crt
+
+- name: Configure verified LDAPS for OL9 SSSD
+  ansible.builtin.template:
+    src: sssd.conf.j2
+    dest: /etc/sssd/sssd.conf
+    owner: root
+    group: root
+    mode: "0600"
+  vars:
+    sssd_ldap_host: "{{ ol9_ldap_host }}"
+    sssd_ldap_tls_cacert: /etc/openldap/certs/cluster-ca.crt
+    sssd_ldap_tls_reqcert: demand
+  register: ol9_ldap_sssd
+
+- name: Check the active authentication profile
+  ansible.builtin.command: authselect current --raw
+  register: ol9_ldap_profile
+  changed_when: false
+  failed_when: ol9_ldap_profile.rc not in [0, 2]
+  check_mode: false
+
+- name: Select the SSSD authentication profile
+  ansible.builtin.command: authselect select sssd with-mkhomedir
+  when: ol9_ldap_profile.stdout.split()[:1] != ['sssd']
+
+- name: Enable home directory creation in the existing SSSD profile
+  ansible.builtin.command: authselect enable-feature with-mkhomedir
+  when:
+    - ol9_ldap_profile.stdout.split()[:1] == ['sssd']
+    - "'with-mkhomedir' not in ol9_ldap_profile.stdout.split()"
+
+- name: Enable the home directory creation service
+  ansible.builtin.systemd:
+    name: oddjobd
+    enabled: true
+    state: started
+
+- name: Apply the current cluster LDAP configuration
+  ansible.builtin.systemd:
+    name: sssd
+    enabled: true
+    state: "{{ 'restarted' if (ol9_ldap_ca.changed or ol9_ldap_sssd.changed) else 'started' }}"
+
+- name: Keep SSH password authentication disabled
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^PasswordAuthentication'
+    line: PasswordAuthentication no
+  notify: restart sshd

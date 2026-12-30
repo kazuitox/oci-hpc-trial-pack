@@ -34,6 +34,16 @@
   become: true
   gather_facts: false
   tasks: 
+    - include_role:
+        name: oci-cn-auth
+      when: >-
+        ansible_distribution == 'OracleLinux' and ansible_distribution_major_version == '9'
+        and cluster_network | bool and not (use_compute_agent | default(false) | bool)
+    - include_role:
+        name: rdma-interface
+      when: >-
+        ansible_distribution == 'OracleLinux' and ansible_distribution_major_version == '9'
+        and cluster_network | bool and not (use_compute_agent | default(false) | bool)
     - include_role: 
         name: healthchecks
 
@@ -96,6 +106,8 @@
   tasks:
     - include_role:
         name: sssd
+      vars:
+        ol9_lite_compute: true
       when: ldap|default(true)|bool
 
 - hosts: compute
@@ -192,6 +204,8 @@
       when: install_application|default(false)|bool and install_paraview|default(false)|bool
     - include_role: 
         name: slurm
+      vars:
+        ol9_lite_compute: true
       when: slurm|default(false)|bool
     - include_role: 
         name: influxdb

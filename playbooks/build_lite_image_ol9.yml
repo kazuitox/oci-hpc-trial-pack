@@ -1,0 +1,164 @@
+---
+- name: Prepare a reusable HPC Oracle Linux 9 lite compute image
+  hosts: image_builder
+  become: true
+  gather_facts: true
+  vars_files:
+    - roles/slurm/defaults/main.yml
+    - roles/slurm/vars/ol9_compute.yml
+    - roles/nfs-client/defaults/main.yml
+    - roles/sssd/vars/ol9_packages.yml
+  vars:
+    ol9_image_slurm_rpm_dir: ""
+  tasks:
+    - name: Require a single Oracle Linux 9 x86_64 image builder
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all | length == 1
+          - ansible_facts.distribution == 'OracleLinux'
+          - ansible_facts.distribution_major_version == '9'
+          - ansible_facts.architecture == 'x86_64'
+        fail_msg: Use one fresh x86_64 HPC Oracle Linux 9 instance in the image_builder group.
+
+    - name: Check for existing cluster configuration
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+        follow: false
+      loop:
+        - /etc/munge/munge.key
+        - /etc/slurm/slurm.conf
+        - /etc/slurm/slurmdbd.conf
+        - /etc/systemd/system/slurmd.service.d/unit.conf
+        - /etc/openldap/certs/cluster-ca.crt
+        - "{{ ssl_ca_cert }}"
+      register: ol9_image_cluster_files
+
+    - name: Check for configured or mounted NFS filesystems
+      ansible.builtin.command:
+        argv: "{{ ['findmnt', '--noheadings', '--types', 'nfs,nfs4', '--output', 'TARGET', item] }}"
+      loop:
+        - --fstab
+        - --kernel
+      register: ol9_image_nfs
+      changed_when: false
+      # findmnt can return either 0 or 1 with an empty result.
+      failed_when: >-
+        ol9_image_nfs.rc not in [0, 1] or
+        (ol9_image_nfs.stderr | trim | length) > 0 or
+        (ol9_image_nfs.stdout | trim | length) > 0
+      check_mode: false
+
+    - name: Require an image builder with no existing cluster settings
+      ansible.builtin.assert:
+        that: ol9_image_existing_files | length == 0
+        fail_msg: "Use a fresh image builder. Found {{ ol9_image_existing_files | join(', ') }}."
+      vars:
+        ol9_image_existing_files: >-
+          {{ ol9_image_cluster_files.results | selectattr('stat.exists') | map(attribute='item') | list }}
+
+    - name: Check the installed Slurm RPM versions
+      ansible.builtin.command:
+        argv: "{{ ['rpm', '-q'] + slurm_ol9_compute_rpm_names }}"
+      register: ol9_image_slurm_installed
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Check for the compute RPMs on the Ansible control host
+      when: ol9_image_slurm_installed.rc != 0
+      block:
+        - name: Require an absolute path to the trusted Slurm RPMs
+          ansible.builtin.assert:
+            that: ol9_image_slurm_rpm_dir is match('^/.+')
+            fail_msg: Set ol9_image_slurm_rpm_dir to the directory containing the matching OL9 Slurm RPMs.
+
+        - name: Verify that every required Slurm RPM file exists
+          ansible.builtin.stat:
+            path: "{{ ol9_image_slurm_rpm_dir }}/{{ item }}.rpm"
+            get_checksum: false
+            get_mime: false
+            get_attributes: false
+            follow: true
+          loop: "{{ slurm_ol9_compute_rpm_names }}"
+          delegate_to: localhost
+          become: false
+          register: ol9_image_rpm_file
+          failed_when: not (ol9_image_rpm_file.stat.isreg | default(false))
+
+    - name: Install compute packages and leave cluster services disabled
+      when: not ansible_check_mode
+      block:
+        - name: Make the Oracle Linux 9 developer repositories available
+          ansible.builtin.dnf:
+            name: oraclelinux-developer-release-el9
+            state: present
+            lock_timeout: 180
+
+        - name: Install compute runtime dependencies from Oracle Linux repositories
+          ansible.builtin.dnf:
+            name: >-
+              {{ nfs_rpm_packages + sssd_ol9_packages + [
+                'munge', 'munge-libs', 'lvm2', 'nvme-cli', 'parted', 'xfsprogs',
+                'iscsi-initiator-utils', 'jq', 'rsync'
+              ] }}
+            enablerepo: "{{ slurm_ol9_repos }}"
+            state: present
+            lock_timeout: 180
+
+        - name: Install the matching local Slurm RPMs
+          when: ol9_image_slurm_installed.rc != 0
+          block:
+            - name: Create a private RPM staging directory on the image builder
+              ansible.builtin.tempfile:
+                state: directory
+                prefix: slurm-image-
+              register: ol9_image_rpm_stage
+
+            - name: Transfer the compute RPMs
+              ansible.builtin.copy:
+                src: "{{ ol9_image_slurm_rpm_dir }}/{{ item }}.rpm"
+                dest: "{{ ol9_image_rpm_stage.path }}/{{ item }}.rpm"
+                mode: "0600"
+              loop: "{{ slurm_ol9_compute_rpm_names }}"
+
+            - name: Install the supplied RPMs and resolve dependencies including PMIx
+              # Ansible's dnf module uses one flag for both repository and local RPM signatures.
+              ansible.builtin.command:
+                argv: >-
+                  {{ ['dnf', '--assumeyes', '--setopt=*.gpgcheck=1', '--setopt=localpkg_gpgcheck=0',
+                      '--enablerepo=' ~ slurm_ol9_repos, 'install'] +
+                     (slurm_ol9_compute_rpm_names |
+                     map('regex_replace', '^', ol9_image_rpm_stage.path ~ '/') |
+                     map('regex_replace', '$', '.rpm') | list) }}
+          always:
+            - name: Remove the temporary RPM staging directory
+              ansible.builtin.file:
+                path: "{{ ol9_image_rpm_stage.path }}"
+                state: absent
+              when: ol9_image_rpm_stage.path is defined
+      # Disable units even if DNF installed some packages before reporting a failure.
+      always:
+        - name: Discover installed systemd services
+          ansible.builtin.service_facts:
+
+        - name: Ensure cluster services are stopped and disabled on the image
+          ansible.builtin.systemd:
+            name: "{{ item }}"
+            enabled: false
+            state: stopped
+          loop:
+            - slurmd.service
+            - munge.service
+            - nfs-server.service
+            - sssd.service
+            - oddjobd.service
+          when: item in ansible_facts.services
+
+    - name: Verify the same package contract used by lite node provisioning
+      ansible.builtin.command:
+        argv: "{{ ['rpm', '-q'] + slurm_ol9_compute_runtime_packages }}"
+      changed_when: false
+      when: not ansible_check_mode
