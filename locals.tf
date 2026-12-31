@@ -8,8 +8,8 @@ locals {
       username                 = "opc"
     }
     OracleLinux9 = {
-      source_uri               = "https://objectstorage.ap-tokyo-1.oraclecloud.com/p/I83OD0IRF-lt4G_GII9j3zjs5Ox-YwG5OMXr3bVXBizyWwIQ6YNIuTwO1ZYzuMcy/n/idqcucnenh88/b/kazuito-bucket/o/Oracle-Linux-9.8-2026.11.20-0-KERNEL-RHCK-DOCA-OFED-3.5.0-2026.12.10-0_hpc-trial-pack_compute-image_v1.0.oci"
-      display_name             = "Oracle-Linux-9.8-2026.11.20-0-KERNEL-RHCK-DOCA-OFED-3.5.0-2026.12.10-0_hpc-trial-pack_compute-image_v1.0"
+      source_uri               = "https://objectstorage.ap-tokyo-1.oraclecloud.com/p/pwtOkWx_8K9YK0Qkl9QWd_tdivbdSwB_7wYwEDtmYnRbhTub5GBnbooWqKCZrrX9/n/idqcucnenh88/b/kazuito-bucket/o/Oracle-Linux-9.8-2026.11.20-0-KERNEL-RHCK-DOCA-OFED-3.5.0-2026.12.10-0_hpc-trial-pack_compute-image_v1.3"
+      display_name             = "Oracle-Linux-9.8-2026.11.20-0-KERNEL-RHCK-DOCA-OFED-3.5.0-2026.12.10-0_hpc-trial-pack_compute-image_v1.3"
       operating_system         = "Oracle Linux"
       operating_system_version = "9.8"
       username                 = "opc"

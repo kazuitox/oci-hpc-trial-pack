@@ -8,21 +8,62 @@ RDMA_OPTIONS="-mca pml ucx -x UCX_NET_DEVICES=mlx5_0:1 -x UCX_IB_TRAFFIC_CLASS=1
 echo OK
 exit
 {% endif%}
-rm /tmp/latency_hostfile
-for i in `cat /etc/hosts | grep .local.vcn | awk '{print $1}'`; do echo $i cpu=1 >> /tmp/latency_hostfile;done
-source `ls /usr/mpi/gcc/openmpi-*/bin/mpivars.sh`
-mpirun -hostfile /tmp/latency_hostfile  $RDMA_OPTIONS  /usr/mpi/gcc/openmpi-*/tests/imb/IMB-MPI1 alltoall > /tmp/latency.out 2>&1
-latency=`cat /tmp/latency.out | grep ' 64 ' | tail -n 1 | awk '{print $NF}' | cut -d. -f1 `
-nodes=`cat /tmp/latency.out | grep ' #processes' | tail -n 1 | awk '{print $NF}'`
-result=KO
+hostfile=/tmp/latency_hostfile
+output=/tmp/latency.out
 
-one_node=`cat /tmp/latency.out | grep 'cannot run this test, minimum number of nodes is 2' | wc -l `
-echo $one_node
-if (( $one_node == 1 ));
-then
-    result=OK
-elif (( $latency/$nodes < 5 ));
-then
-    result=OK
+fail_check() {
+    printf 'KO\n'
+    printf '%s\n' "$1" >&2
+    if [[ -s "$output" ]]; then
+        printf '%s\n' "MPI output ($output):" >&2
+        cat "$output" >&2
+    fi
+    exit 1
+}
+
+if ! : > "$output"; then
+    printf 'KO\n'
+    exit 1
 fi
-echo $result
+if ! awk '/[.]local[.]vcn/ {print $1 " cpu=1"}' /etc/hosts > "$hostfile" || [[ ! -s "$hostfile" ]]; then
+    fail_check "No MPI hosts found in $hostfile"
+fi
+
+shopt -s nullglob
+mpi_envs=(/usr/mpi/gcc/openmpi-*/bin/mpivars.sh)
+if [[ -z "${mpi_envs[0]-}" ]]; then
+    fail_check "Open MPI environment not found: /usr/mpi/gcc/openmpi-*/bin/mpivars.sh"
+fi
+mpi_env=${mpi_envs[0]}
+if ! source "$mpi_env" > "$output" 2>&1; then
+    fail_check "Unable to load the Open MPI environment: $mpi_env"
+fi
+benchmark=${mpi_env%/bin/mpivars.sh}/tests/imb/IMB-MPI1
+if [[ ! -x "$benchmark" ]]; then
+    fail_check "MPI benchmark is missing or not executable: $benchmark"
+fi
+
+mpi_status=0
+mpirun -hostfile "$hostfile" $RDMA_OPTIONS "$benchmark" alltoall >> "$output" 2>&1 || mpi_status=$?
+one_node=$(grep -cF 'cannot run this test, minimum number of nodes is 2' "$output" || true)
+if [[ "$one_node" == 1 && $(wc -l < "$hostfile") -eq 1 ]]; then
+    echo OK
+    exit 0
+fi
+if (( mpi_status != 0 )); then
+    fail_check "mpirun failed (exit $mpi_status)"
+fi
+
+latency=$(awk '/ 64 / { value = $NF } END { print value }' "$output")
+nodes=$(awk '/(^|[[:space:]])#processes/ { value = $NF } END { print value }' "$output")
+if [[ ! "$latency" =~ ^[0-9]+([.][0-9]+)?$ || ! "$nodes" =~ ^[0-9]+$ ]] ||
+   (( 10#$nodes == 0 )); then
+    fail_check "MPI output has no valid 64-byte latency or positive process count (mpirun exit $mpi_status)"
+fi
+
+# Preserve the existing integer threshold calculation.
+if (( 10#${latency%%.*} / 10#$nodes < 5 )); then
+    echo OK
+else
+    fail_check "MPI latency exceeds the threshold (64-byte latency=$latency, processes=$nodes)"
+fi

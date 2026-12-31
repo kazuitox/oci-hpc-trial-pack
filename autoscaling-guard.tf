@@ -19,7 +19,8 @@ locals {
     "bin/delete_cluster.sh", "bin/initial_configure_state.py", "bin/autoscaling_recovery.py",
     "bin/resize.py", "bin/autoscaling_pool_check.py", "bin/autoscaling_failure_notify.py",
     "autoscaling/crontab/autoscale_slurm.sh", "autoscaling/crontab/autoscale_slurm_disable-resize.sh",
-    "autoscaling/tf_init/instance-pool.tf", "autoscaling/tf_init/instance-pool-configuration.tf"
+    "autoscaling/tf_init/instance-pool.tf", "autoscaling/tf_init/instance-pool-configuration.tf",
+    "autoscaling/tf_init/cluster-network-configuration.tf"
   ]
 }
 
@@ -81,6 +82,10 @@ resource "null_resource" "autoscaling_guard_deploy" {
   provisioner "file" {
     source      = "${path.module}/autoscaling/tf_init/instance-pool-configuration.tf"
     destination = "/opt/oci-hpc/autoscaling/tf_init/instance-pool-configuration.tf"
+  }
+  provisioner "file" {
+    source      = "${path.module}/autoscaling/tf_init/cluster-network-configuration.tf"
+    destination = "/opt/oci-hpc/autoscaling/tf_init/cluster-network-configuration.tf"
   }
   provisioner "file" {
     source      = "${path.module}/autoscaling/tf_init/instance-pool.tf"

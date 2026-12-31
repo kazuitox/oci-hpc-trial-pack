@@ -1,0 +1,81 @@
+---
+- name: Identify the default boot kernel
+  ansible.builtin.command: grubby --default-kernel
+  register: ol9_boot_kernel
+  changed_when: false
+  check_mode: false
+
+- name: Validate the default kernel path
+  ansible.builtin.assert:
+    that: ol9_boot_kernel.stdout is match('^/boot/vmlinuz-[A-Za-z0-9._+-]+$')
+
+- name: Set the target initramfs path
+  ansible.builtin.set_fact:
+    ol9_boot_kernel_release: "{{ ol9_boot_kernel.stdout | basename | regex_replace('^vmlinuz-', '') }}"
+
+- name: Inspect existing initramfs wiring
+  ansible.builtin.command:
+    argv:
+      - lsinitrd
+      - "/boot/initramfs-{{ ol9_boot_kernel_release }}.img"
+  register: ol9_existing_initramfs
+  changed_when: false
+  check_mode: false
+
+- name: Require dracut's initrd NetworkManager service
+  ansible.builtin.assert:
+    that: ol9_existing_initramfs.stdout is search('/nm-initrd[.]service( |$)')
+    fail_msg: The default kernel initramfs does not contain dracut's nm-initrd.service.
+
+- name: Create the initrd service drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/nm-initrd.service.d
+    state: directory
+    mode: '0755'
+
+- name: Install the opt-in boot profile adjustment and persist it across initramfs builds
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - src: ol9-ipv4-boot/adjust-profile.sh
+      dest: /usr/libexec/oci-hpc-ipv4-boot
+      mode: '0755'
+    - src: ol9-ipv4-boot/90-oci-hpc-ipv4-boot.conf
+      dest: /etc/systemd/system/nm-initrd.service.d/90-oci-hpc-ipv4-boot.conf
+      mode: '0644'
+    - src: ol9-ipv4-boot/90-oci-hpc-ipv4-boot-dracut.conf
+      dest: /etc/dracut.conf.d/90-oci-hpc-ipv4-boot.conf
+      mode: '0644'
+  register: ol9_boot_profile_install
+
+- name: Build and verify a replacement initramfs for the default kernel
+  ansible.builtin.shell: |
+    set -eu
+    boot_image="/boot/initramfs-${BOOT_KERNEL_RELEASE}.img"
+    staged_image=$(mktemp "${boot_image}.oci-hpc.XXXXXX")
+    trap 'rm -f "$staged_image"' EXIT
+    dracut --force "$staged_image" "$BOOT_KERNEL_RELEASE"
+    contents=$(lsinitrd "$staged_image")
+    grep -Eq '/nm-initrd[.]service([[:space:]]|$)' <<< "$contents"
+    grep -Fq 'nm-initrd.service.d/90-oci-hpc-ipv4-boot.conf' <<< "$contents"
+    grep -Fq 'usr/libexec/oci-hpc-ipv4-boot' <<< "$contents"
+    chmod --reference="$boot_image" "$staged_image"
+    chown --reference="$boot_image" "$staged_image"
+    if command -v selinuxenabled >/dev/null && selinuxenabled; then
+      chcon --reference="$boot_image" "$staged_image"
+    fi
+    mv -f "$staged_image" "$boot_image"
+  args:
+    executable: /bin/bash
+  environment:
+    BOOT_KERNEL_RELEASE: "{{ ol9_boot_kernel_release }}"
+  when:
+    - not ansible_check_mode
+    - >-
+      ol9_boot_profile_install.changed or
+      'nm-initrd.service.d/90-oci-hpc-ipv4-boot.conf' not in ol9_existing_initramfs.stdout or
+      'usr/libexec/oci-hpc-ipv4-boot' not in ol9_existing_initramfs.stdout

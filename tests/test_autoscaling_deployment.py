@@ -84,6 +84,28 @@ locals { launch = """ + tags.strip() + " }\n")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(hashlib.sha256(expected.encode()).hexdigest(), result.stdout)
 
+    def test_cluster_network_launch_disables_imdsv1(self):
+        for prefix in (ROOT, ROOT / 'autoscaling/tf_init'):
+            with self.subTest(prefix=prefix):
+                config = (prefix / 'cluster-network-configuration.tf').read_text()
+                self.assertRegex(config, r'launch_details\s*\{\s*instance_options\s*\{'
+                                        r'\s*are_legacy_imds_endpoints_disabled\s*=\s*true\s*\}')
+                network = (prefix / 'cluster-network.tf').read_text()
+                self.assertRegex(network, r'instance_configuration_id\s*=\s*'
+                                          r'oci_core_instance_configuration\.'
+                                          r'cluster-network-instance_configuration\[0\]\.id')
+
+    def test_existing_controller_receives_cluster_network_template(self):
+        deploy = (ROOT / 'autoscaling-guard.tf').read_text()
+        path = 'autoscaling/tf_init/cluster-network-configuration.tf'
+        manifest = deploy.split('autoscaling_files = [', 1)[1].split(']', 1)[0]
+        self.assertIn('"' + path + '"', manifest)
+        source = 'source      = "${path.module}/' + path + '"'
+        destination = 'destination = "/opt/oci-hpc/' + path + '"'
+        self.assertIn(source + '\n    ' + destination, deploy)
+        self.assertLess(deploy.index(destination),
+                        deploy.index('bash /opt/oci-hpc/bin/install_autoscaling_scheduler.sh'))
+
     def test_release_and_controller_manifest(self):
         deploy = (ROOT / 'autoscaling-guard.tf').read_text()
         self.assertEqual((ROOT / 'conf/VERSION').read_text().strip(), 'v1.7.0')

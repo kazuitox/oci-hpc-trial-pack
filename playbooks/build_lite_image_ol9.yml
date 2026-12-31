@@ -162,3 +162,7 @@
         argv: "{{ ['rpm', '-q'] + slurm_ol9_compute_runtime_packages }}"
       changed_when: false
       when: not ansible_check_mode
+
+    - name: Configure optional IPv4-only early boot for the image
+      ansible.builtin.include_tasks: ol9_ipv4_boot.yml
+      when: ol9_image_ipv4_boot | default(false) | bool

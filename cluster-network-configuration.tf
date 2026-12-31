@@ -40,6 +40,9 @@ resource "oci_core_instance_configuration" "cluster-network-instance_configurati
     }
 
     launch_details {
+      instance_options {
+        are_legacy_imds_endpoints_disabled = true
+      }
       availability_domain = var.ad
       compartment_id      = var.targetCompartment
       create_vnic_details {

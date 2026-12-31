@@ -203,6 +203,8 @@ bash bin/switch_playbook.sh image-ol9 ./image-builder.ini \
 
 `/nfs/cluster/slurm_rpms` は共有 NFS を使う場合の RPM 配置先です。別の場所に置いた場合は、Ansible 実行ホスト上の絶対パスを指定してください。`--check` で対象 OS、既存のクラスタ設定、RPM ファイルを確認できたら、同じコマンドを `--check` を外して実行します。プレイブックが成功したら、イメージ作成用の SSH 鍵や cloud-init のインスタンス状態を OCI のイメージ取得手順に沿って整理してから、専用インスタンスを停止し、Custom Image を取得します。
 
+IPv4 のみで管理ネットワークを構成するイメージでは、イメージ作成時に `-e ol9_image_ipv4_boot=true` を指定できます。initrd で生成された既定プロファイルに限り、IPv4 の自動設定を維持したまま待機時間を5秒に設定し、IPv6 を無効化します。NIC 名は指定せず、RDMA プロファイルには適用しません。dracut の設定として保存するため、以降の initramfs 再生成にも含まれます。作成用インスタンスの起動を確認してから Custom Image を取得し、利用する Shape ごとに SSH と必要な通信を確認してください。
+
 Resource Manager の ADVANCED モードで Compute の Marketplace Image を無効にし、`import_compute_image_from_object_storage` を有効にします。エクスポート先を `compute_image_source_uri`、新しい表示名を `compute_image_display_name`、元イメージの OL9 バージョンを `compute_image_operating_system_version` に設定します。この構成では初期セットアップの最後にコントローラー上で `switch_playbook.sh lite` が実行されます。
 
 既存コントローラーで手動切替する場合は、この版のスクリプトとプレイブックを配布し、対象キューのイメージを登録した上で `bash /opt/oci-hpc/bin/switch_playbook.sh lite` を実行します。lite はコントローラー全体の切替なので、同じコントローラーの各 Autoscaling キューで、必要パッケージを導入済みのイメージを使用してください。OL9 lite ノードでは、必要な Slurm RPM が不足している場合に構築を停止します。
