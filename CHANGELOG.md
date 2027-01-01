@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [v1.7.1] - 2027-01-01
+
 ### Added
 
 - Controller の診断スキルに症状別の案内と開発者への引き継ぎ手順を追加し、開発用の Grok Build で調査・修正・テストを行う `oci-hpc-maintainer` を同梱しました。
@@ -12,6 +14,8 @@
 - Generative AI Project と API キーメタデータを扱うため、ルートの OCI Provider を 9.9.0 に更新しました。
 
 ### Fixed
+
+- SIMPLE モードで Oracle Linux 9 を選ぶと、Controller と計算ノードに OL9 を使用します。計算ノード用の別イメージを指定しない場合は、初期構築と Autoscaling の計算ノードに Controller と同じ Marketplace イメージを使用します。既存の SIMPLE OL9 スタックでは、適用前に Controller の置き換えが発生するか Plan で確認してください。
 
 - Ansible が Controller に `grok` コマンドと Chicago の Grok 4.7 の `config.toml` を配備し、管理者（Oracle Linux では `opc`）のログイン環境で起動、スキル検出、推論を確認します。
 
