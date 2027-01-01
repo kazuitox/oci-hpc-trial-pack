@@ -32,13 +32,14 @@ locals {
   cluster_os_key                      = replace(var.cluster_os, " ", "")
   simple_compute_image                = local.simple_compute_images[local.cluster_os_key]
   simple_preinstalled_compute_image   = local.cluster_os_key == "Ubuntu24.04" ? true : var.use_preinstalled_compute_image
-  simple_ol9_platform_image           = local.simple_mode && local.cluster_os_key == "OracleLinux9" && !local.simple_preinstalled_compute_image
-  effective_use_marketplace_image     = local.simple_mode ? !local.simple_preinstalled_compute_image && !local.simple_ol9_platform_image : var.use_marketplace_image
+  use_controller_image_for_compute    = local.use_ol9_controller && !local.simple_preinstalled_compute_image
+  # The Controller subscription also covers compute nodes using its image OCID.
+  effective_use_marketplace_image     = local.simple_mode ? !local.simple_preinstalled_compute_image && !local.use_controller_image_for_compute : var.use_marketplace_image
   effective_import_compute_image      = local.simple_mode ? local.simple_preinstalled_compute_image : var.import_compute_image_from_object_storage
   use_imported_compute_image           = local.effective_import_compute_image && !local.effective_use_marketplace_image
   use_imported_compute_image_for_controller = local.simple_mode && local.use_imported_compute_image && local.cluster_os_key != "OracleLinux9"
   import_gpgpu_compute_image          = local.simple_mode && local.cluster_os_key == "Ubuntu24.04" && var.import_gpcpu_image_from_object_storage
-  use_ol9_controller = local.simple_mode && local.cluster_os_key == "OracleLinux9" && var.simple_ol9_controller
+  use_ol9_controller = local.simple_mode && local.cluster_os_key == "OracleLinux9"
   effective_use_marketplace_image_controller = local.use_ol9_controller || (
     !local.use_imported_compute_image_for_controller && var.use_marketplace_image_controller
   )
@@ -67,7 +68,7 @@ locals {
     [for compatibility in oci_core_shape_management.compute_node_custom_image_compatible_shapes : compatibility.image_id],
   )))
   image_ocid = local.use_imported_compute_image ? local.imported_compute_image_ocid : (
-    local.simple_ol9_platform_image ? data.oci_core_images.ol9_compute[0].images[0].id : (
+    local.use_controller_image_for_compute ? local.controller_image : (
       var.unsupported ? var.image_ocid : var.image
     )
   )
@@ -181,7 +182,7 @@ locals {
   ) : trimspace(var.autoscaling_failure_admin_email)
   autoscaling_failure_topic_id = var.autoscaling_failure_notifications_enabled ? oci_ons_notification_topic.autoscaling_failure[0].id : ""
 
-  controller_image = local.use_imported_compute_image_for_controller ? local.image_ocid : (
+  controller_image = local.use_imported_compute_image_for_controller ? local.imported_compute_image_ocid : (
     local.effective_use_marketplace_image_controller ? oci_core_app_catalog_subscription.controller_mp_image_subscription[0].listing_resource_id : local.custom_controller_image_ocid
   )
 

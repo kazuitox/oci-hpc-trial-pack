@@ -33,14 +33,16 @@ class ImageSelection(unittest.TestCase):
         self.assertRegex(variables, r'variable "slurm_ol9_rpm_par_url" [^}]*sensitive\s*=\s*true')
         self.assertTrue(yaml.safe_load((TASKS / 'download_el9.yml').read_text())[1]['block'][0]['no_log'])
 
-    def test_platform_lookup_is_scoped_to_ol9_and_selected_shape(self):
-        data = (ROOT / 'data.tf').read_text().split('data "oci_core_images" "ol9_compute"')[1].split('\n}')[0]
-        self.assertRegex(data, r'count\s*=\s*local.simple_ol9_platform_image \? 1 : 0')
-        self.assertRegex(data, r'shape\s*=\s*local.shape')
-        self.assertRegex(data, r'operating_system_version\s*=\s*"9"')
-        pattern = re.search(r'values\s*=\s*\["([^"]+)"', data).group(1)
-        self.assertRegex('Oracle-Linux-9.8-2026.11.20-0', pattern)
-        self.assertNotRegex('Oracle-Linux-8.10-2026.11.20-0', pattern)
+    def test_autoscaling_queue_uses_resolved_image_on_both_controllers(self):
+        for filename in ('controller.tf', 'slurm_ha.tf'):
+            with self.subTest(filename=filename):
+                source = (ROOT / filename).read_text()
+                cluster = source.split('resource "null_resource" "cluster', 1)[1]
+                triggers = cluster.split('triggers = ', 1)[1].split('provisioner ', 1)[0]
+                self.assertRegex(triggers, r'ol9_compute_image\s*=\s*local.compute_node_image_ocid')
+                queue = cluster.split('/queues.conf", {', 1)[1].split('})', 1)[0]
+                self.assertRegex(queue, r'(?m)^\s*image\s*=\s*local.compute_node_image_ocid,$')
+                self.assertIn('use_marketplace_image = local.effective_use_marketplace_image', queue)
 
     @unittest.skipUnless(TF, 'Terraform console required')
     def test_image_matrix(self):
@@ -56,7 +58,6 @@ class ImageSelection(unittest.TestCase):
   is_gpu_compute_shape = false
 }
 '''
-        hcl = re.sub(r'data\.oci_core_images\.ol9_compute\[0\]\.images\[0\]\.id', '"platform9"', hcl)
         hcl = hcl.replace('oci_core_image.compute_node_gpgpu_custom_image[0].id', '"gpu"')
         for prefix, value in [('controller_', 'controller8'), ('', 'market8')]:
             hcl = hcl.replace('oci_core_app_catalog_subscription.' + prefix +
@@ -66,7 +67,9 @@ class ImageSelection(unittest.TestCase):
         hcl = hcl.replace('"controller8"', '(local.controller_listing == "HPC_OL9" ? "controller9" : "controller8")')
         for key in sorted(set(re.findall(r'var\.(\w+)', hcl))):
             hcl += 'variable "' + key + '" {}\n'
-        defaults = dict(ui_mode='SIMPLE', simple_ol9_controller=False, marketplace_listing_controller='HPC_OL8', use_marketplace_image=False,
+        variables = (ROOT / 'variables.tf').read_text()
+        hcl += re.search(r'^variable "simple_ol9_controller" \{[^}]+\}', variables, re.M).group() + '\n'
+        defaults = dict(ui_mode='SIMPLE', marketplace_listing_controller='HPC_OL8', use_marketplace_image=False,
                         use_marketplace_image_controller=True, import_gpcpu_image_from_object_storage=False,
                         import_compute_image_from_object_storage=False, compute_image_source_uri='uri',
                         compute_image_display_name='display', compute_image_operating_system='OS',
@@ -74,16 +77,17 @@ class ImageSelection(unittest.TestCase):
                         controller_username='opc', unsupported=True, image_ocid='manual', image='standard',
                         cluster_network=False)
         cases = [
-            ('Oracle Linux 9', True, 'imported', 'controller9', 'opc', dict(simple_ol9_controller=True)),
-            ('Oracle Linux 9', False, 'platform9', 'controller9', 'opc', dict(simple_ol9_controller=True)),
+            ('Oracle Linux 9', True, 'imported', 'controller9', 'opc', {}),
+            ('OracleLinux9', False, 'controller9', 'controller9', 'opc', {}),
+            ('Oracle Linux 9', True, 'imported', 'controller9', 'opc', dict(simple_ol9_controller=False)),
+            ('Oracle Linux 9', False, 'controller9', 'controller9', 'opc',
+             dict(simple_ol9_controller=True, use_marketplace_image_controller=False, cluster_network=True)),
             ('Oracle Linux 8', False, 'market8', 'controller8', 'opc',
              dict(simple_ol9_controller=True, marketplace_listing_controller='HPC_OL9')),
             ('Oracle Linux 9', False, 'market8', 'controller9', 'opc',
              dict(ui_mode='ADVANCED', use_marketplace_image=True, marketplace_listing_controller='HPC_OL9')),
             ('Oracle Linux 8', True, 'imported', 'imported', 'opc', {}),
             ('OracleLinux8', False, 'market8', 'controller8', 'opc', {}),
-            ('Oracle Linux 9', True, 'imported', 'controller8', 'opc', {}),
-            ('OracleLinux9', False, 'platform9', 'controller8', 'opc', {}),
             ('Ubuntu 24.04', False, 'imported', 'imported', 'ubuntu', {}),
             ('Ubuntu24.04', True, 'imported', 'imported', 'ubuntu', {}),
             ('Oracle Linux 9', True, 'manual', 'custom-controller', 'opc',
@@ -101,11 +105,14 @@ class ImageSelection(unittest.TestCase):
                     result = subprocess.run([TF, 'console', '-no-color'], cwd=tmp, text=True,
                         input='jsonencode([local.instance_pool_image,local.cluster_network_image,'
                               'local.controller_image,local.compute_username,local.controller_username,'
-                              'local.compute_image_operating_system_version])\n',
+                              'local.compute_image_operating_system_version,local.compute_node_image_ocid,'
+                              'local.effective_use_marketplace_image])\n',
                         capture_output=True, timeout=30)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     actual = json.loads(json.loads(result.stdout))
                     self.assertEqual(actual[:5], [compute, compute, controller, user, user])
+                    if compute == 'controller9':
+                        self.assertEqual(actual[6:], [controller, False])
                     if compute == 'imported' and '9' in os_name:
                         self.assertTrue(actual[5].startswith('9.'))
 

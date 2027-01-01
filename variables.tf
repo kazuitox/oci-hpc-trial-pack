@@ -172,10 +172,11 @@ variable "ood_vnc_gpu_image_operating_system_version" {
   default = "8.10"
 }
 variable "slurm" { default = true }
+# Keep accepting the input saved by older Resource Manager stacks and tfvars.
 variable "simple_ol9_controller" {
   type        = bool
   default     = false
-  description = "Experimental OL9 Marketplace controller image for SIMPLE Oracle Linux 9 deployments."
+  description = "Deprecated compatibility input. SIMPLE Oracle Linux 9 always uses an OL9 controller."
 }
 
 locals {
