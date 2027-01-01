@@ -81,9 +81,11 @@ rpm() {
             self.assertEqual("changetype: add" in output, not modules)
 
     def test_schema_and_cron_defaults(self):
-        fields = yaml.safe_load((ROOT / "schema.yaml").read_text())["variables"]
-        self.assertFalse(fields["simple_ol9_controller"]["default"])
-        self.assertIn("HPC_OL9", fields["marketplace_listing_controller"]["enum"])
+        schema = yaml.safe_load((ROOT / "schema.yaml").read_text())
+        self.assertFalse(schema["variables"]["simple_ol9_controller"]["visible"])
+        for group in schema["variableGroups"]:
+            self.assertNotIn("${simple_ol9_controller}", group["variables"])
+        self.assertIn("HPC_OL9", schema["variables"]["marketplace_listing_controller"]["enum"])
         tasks = yaml.safe_load((ROLES / "cron/tasks/el.yml").read_text())
         job = next(t["cron"]["job"] for t in tasks if t["cron"]["minute"] == "*"
                    and "disable-resize" in t["cron"]["job"])

@@ -173,9 +173,9 @@ HPC_OL8
 
 ### Oracle Linux 9 の Slurm RPM
 
-Resource Manager のシンプルモードで Oracle Linux 9 を選び、「必要パッケージがインストール済みの Compute Image を使用」を有効にすると、OL9.8 の Custom Image をインポートし、計算ノード用の `queues.conf` に登録します。チェックを外した場合は、選択したシェイプに対応する OL9 の Platform Image を使用します。
+Resource Manager のシンプルモードで Oracle Linux 9 を選び、「必要パッケージがインストール済みの Compute Image を使用」を有効にすると、OL9.8 の Custom Image をインポートし、計算ノード用の `queues.conf` に登録します。チェックを外した場合は、初期配置と Autoscaling の計算ノードに Controller と同じ `HPC_OL9` のイメージ OCID を使用します。このイメージに対応する x86_64 のシェイプを選択してください。
 
-Controller も OL9 にする場合は、新規環境で「Controller にも Oracle Linux 9 を使用」を有効にします。既定値は無効です。詳細モードでは Controller の Marketplace Image を有効にし、`HPC_OL9` を指定します。OL9.5 の x86_64 Marketplace Image を使用します。既存 Controller の変更はインスタンスを置換する可能性があります。
+シンプルモードで Oracle Linux 9 を選ぶと、Controller は `HPC_OL9`（OL9.5 の x86_64 Marketplace Image）を使用します。詳細モードで Controller を OL9 にするには、Controller の Marketplace Image を有効にして `HPC_OL9` を指定します。OL8 Controller が稼働している既存のシンプルモードの OL9 スタックにこの構成を適用すると、Controller が置換される可能性があります。
 
 HPC_OL9 Controller で Slurm を使用する場合は初回から読み取り専用 PAR が必要です。`playbooks/roles/slurm/vars/el_vars.yml` の `slurm_all_packages` にある EL9 RPM 全11件を用意してください。特に `slurm-slurmctld` と `slurm-slurmdbd` が必要です。Controller から Oracle Linux の yum、PyPI、HashiCorp、Object Storage、Open OnDemand 有効時は yum.osc.edu への接続が必要です。PAR はログやテスト結果に含めないでください。
 

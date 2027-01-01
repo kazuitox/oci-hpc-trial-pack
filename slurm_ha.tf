@@ -203,7 +203,9 @@ resource "null_resource" "cluster_backup" {
     cluster_instances           = join(", ", local.cluster_instances_names)
     cluster_instance_ids        = join(", ", local.cluster_instances_ids)
     local_block_volume_settings = sha256(jsonencode([var.use_local_block_volume, var.local_block_volume_size, var.local_block_volume_performance, var.local_block_volume_mount_point]))
-  }, var.slurm_job_notifications_enabled ? {
+  }, local.use_ol9_controller ? {
+    ol9_compute_image = local.compute_node_image_ocid
+  } : {}, var.slurm_job_notifications_enabled ? {
     slurm_notification_settings = sha256(jsonencode([
       local.slurm_notification_cluster_scope,
       local.slurm_notification_deployment_id,
