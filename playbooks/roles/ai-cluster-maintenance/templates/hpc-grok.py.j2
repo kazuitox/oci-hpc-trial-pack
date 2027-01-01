@@ -1,0 +1,231 @@
+#!{{ ai_maintenance_install }}/venv/bin/python
+"""Run the isolated workspace against the managed OCI Grok profile."""
+from datetime import datetime, timedelta, timezone
+import fcntl
+import pwd
+import json
+import os
+from pathlib import Path
+import sys
+import subprocess
+import socketserver
+import threading
+import tempfile
+
+import oci
+
+HOME = Path("{{ ai_maintenance_home }}")
+INSTALL = Path("{{ ai_maintenance_install }}")
+SETTINGS = INSTALL / "settings.json"
+PYTHON = "{{ ai_maintenance_python }}"
+BWRAP = "/usr/bin/bwrap"
+DAEMON_EXECUTABLES = ("/bin/sh", "/usr/bin/env", "/usr/bin/cat", "/usr/bin/sleep", "/usr/bin/rm")
+READY_REPLY = "HPC_GROK_READY"
+
+
+
+def save_key(path, record):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            json.dump(record, output)
+            output.flush()
+            os.fsync(output.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def list_matching_keys(client, compartment, name):
+    result = oci.pagination.list_call_get_all_results(
+        client.list_api_keys, compartment, display_name=name
+    )
+    return [item for item in result.data if item.display_name == name]
+
+
+def managed_key(settings, prepare):
+    cache_path = INSTALL / "key-state" / "oci-api-key.json"
+    record = json.loads(cache_path.read_text()) if cache_path.exists() else {}
+    compartment = settings["compartment_id"]
+    name = settings["key_name"]
+    now = datetime.now(timezone.utc)
+    current = (
+        record.get("compartment_id") == compartment
+        and record.get("key_name") == name
+        and record.get("secret")
+        and datetime.fromisoformat(record["expires_at"]) > now
+    )
+    if current and not prepare:
+        return record["secret"], False
+
+    signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
+    client = oci.generative_ai.GenerativeAiClient(
+        {"region": settings["region"]}, signer=signer, timeout=(10, 30)
+    )
+    matches = list_matching_keys(client, compartment, name)
+    if len(matches) > 1:
+        raise RuntimeError("Multiple matching OCI Generative AI keys")
+    if current:
+        if [item.id for item in matches] != [record["key_id"]]:
+            raise RuntimeError("The saved OCI key is not visible yet")
+        return record["secret"], False
+
+    models = oci.generative_ai.models
+    expiry = now.replace(microsecond=0) + timedelta(days=89)
+    detail = models.KeyDetails(key_name="grok-build", time_expiry=expiry)
+    if matches:
+        response = client.renew_api_key(
+            matches[0].id, models.RenewApiKeyDetails(details=detail)
+        ).data
+    else:
+        # Keep CreateApiKey idempotent if a retry occurs before list consistency.
+        response = client.create_api_key(
+            models.CreateApiKeyDetails(
+                compartment_id=compartment, display_name=name, key_details=[detail]
+            ),
+            opc_retry_token=name,
+            retry_strategy=oci.retry.DEFAULT_RETRY_STRATEGY,
+        ).data
+    key = next((item for item in response.keys or [] if item.key_name == "grok-build"), None)
+    if key is None or not key.key:
+        raise RuntimeError("OCI returned no usable API key secret")
+    save_key(cache_path, {
+        "compartment_id": compartment,
+        "key_name": name,
+        "key_id": response.id,
+        "secret": key.key,
+        "expires_at": key.time_expiry.isoformat(),
+    })
+    if prepare and [item.id for item in list_matching_keys(client, compartment, name)] != [response.id]:
+        raise RuntimeError("The new OCI key is not visible yet")
+    return key.key, True
+
+
+def run_isolated_cli(key, cli_args, capture=False):
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    helper = INSTALL / "isolated-network.py"
+    spec = spec_from_file_location("hpc_ai_network", helper)
+    network = module_from_spec(spec)
+    spec.loader.exec_module(network)
+    account = pwd.getpwnam("hpcgrok")
+    cli = HOME / ".local" / "bin" / "grok"
+    command = [
+        BWRAP, "--unshare-all", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
+        "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+        "--hostname", "hpc-ai",
+        "--chdir", str(HOME / "workspace"),
+    ]
+    for system_path in ("/usr/lib", "/usr/lib64", "/usr/share/terminfo"):
+        if Path(system_path).is_dir():
+            command.extend(["--ro-bind", system_path, system_path])
+    for link in ("/lib", "/lib64"):
+        if Path(link).exists():
+            command.extend(["--symlink", "/usr" + link, link])
+    # The Linux background service uses /bin/sh and command -p for its own
+    # lifecycle. Expose those executables individually inside the namespace.
+    for executable in (PYTHON, *DAEMON_EXECUTABLES):
+        command.extend(["--ro-bind", str(Path(executable).resolve(strict=True)), executable])
+    for entry in (".local", ".grok", "workspace"):
+        source = str(HOME / entry)
+        mode = "--bind" if entry == ".grok" else "--ro-bind"
+        command.extend([mode, source, source])
+    command.extend(["--ro-bind", str(helper), "/runtime/isolated-network.py"])
+    trust_bundle = next(
+        Path(path).resolve() for path in (
+            "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+        ) if Path(path).is_file()
+    )
+    command.extend(["--ro-bind", str(trust_bundle), "/etc/ssl/certs/ca-certificates.crt"])
+
+    proxy = f"http://127.0.0.1:{network.PROXY_PORT}"
+    env = {
+        "HOME": str(HOME),
+        "USER": "hpcgrok",
+        "PATH": f"{cli.parent}:/usr/bin",
+        "LANG": "C.UTF-8",
+        "TERM": os.environ.get("TERM", "xterm"),
+        "GROK_HOME": str(HOME / ".grok"),
+        "GROK_NO_LEADER": "1",
+        "GROK_DISABLE_AUTOUPDATER": "1",
+        "HPC_AI_HOST_NETNS": os.readlink("/proc/self/ns/net"),
+        "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt",
+        "NODE_EXTRA_CA_CERTS": "/etc/ssl/certs/ca-certificates.crt",
+        "HTTPS_PROXY": proxy,
+        "https_proxy": proxy,
+        "OCI_GENAI_API_KEY": key,
+    }
+    with tempfile.TemporaryDirectory(prefix="oci-hpc-ai-") as directory:
+        directory = Path(directory)
+        socket_path = directory / "inference.sock"
+        passwd = directory / "passwd"
+        group = directory / "group"
+        passwd.write_text(f"hpcgrok:x:{account.pw_uid}:{account.pw_gid}::{HOME}:/usr/bin/false\n")
+        group.write_text(f"hpcgrok:x:{account.pw_gid}:\n")
+        for identity, destination in ((passwd, "/etc/passwd"), (group, "/etc/group")):
+            identity.chmod(0o644)
+            command.extend(["--ro-bind", str(identity), destination])
+        os.chown(directory, 0, account.pw_gid)
+        directory.chmod(0o750)
+        with socketserver.ThreadingUnixStreamServer(str(socket_path), network.InferenceTunnel) as tunnel:
+            tunnel.daemon_threads = True
+            os.chown(socket_path, 0, account.pw_gid)
+            socket_path.chmod(0o660)
+            threading.Thread(target=tunnel.serve_forever, daemon=True).start()
+            try:
+                command.extend(["--ro-bind", str(directory), "/run/oci-hpc-ai", "--"])
+                command.extend([PYTHON, "-I", "-B", "/runtime/isolated-network.py", str(cli), *cli_args])
+                return subprocess.run(
+                    command, env=env, user=account.pw_uid, group=account.pw_gid,
+                    extra_groups=[], stdout=subprocess.PIPE if capture else None,
+                    text=capture,
+                )
+            finally:
+                tunnel.shutdown()
+
+
+def main():
+    if os.geteuid() != 0:
+        if Path(sys.argv[0]).name == "grok":
+            os.execv("/usr/bin/sudo", ["sudo", "-n", "--", "/usr/local/bin/hpc-grok", *sys.argv[1:]])
+        sys.exit("Start with: grok or sudo /usr/local/bin/hpc-grok")
+    action = sys.argv[1:]
+    if action not in ([], ["--prepare"], ["--version"], ["--inspect"], ["--check"]):
+        sys.exit("Usage: hpc-grok [--version|--inspect|--check]")
+    os.umask(0o077)
+    key = ""
+    changed = False
+    try:
+        if action not in (["--version"], ["--inspect"]):
+            with (INSTALL / "key-state" / "oci-api-key.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                key, changed = managed_key(json.loads(SETTINGS.read_text()), action == ["--prepare"])
+
+        if action == ["--prepare"]:
+            print("updated" if changed else "ready")
+            return
+        if action == ["--version"]:
+            sys.exit(run_isolated_cli(key, ["--version"]).returncode)
+
+        # File and network restrictions are applied by the verified outer bwrap.
+        cli_args = ["--sandbox", "off"]
+        if action == ["--inspect"]:
+            sys.exit(run_isolated_cli(key, [*cli_args, "inspect", "--json"]).returncode)
+        if action == ["--check"]:
+            result = run_isolated_cli(key, [
+                *cli_args, "--model", "grok-4.7", "-p",
+                f"Reply with exactly {READY_REPLY}. Do not call tools or read any files.",
+            ], capture=True)
+            if result.returncode or READY_REPLY not in result.stdout:
+                sys.exit("Grok 4.7 inference readiness check failed.")
+            print("Grok 4.7 inference is ready.")
+            return
+        sys.exit(run_isolated_cli(key, cli_args).returncode)
+    except oci.exceptions.ServiceError as exc:
+        sys.exit(f"OCI Generative AI key operation failed (HTTP {exc.status}, {exc.code})")
+    except (KeyError, OSError, RuntimeError, ValueError, oci.exceptions.RequestException) as exc:
+        sys.exit(f"Grok Build setup failed ({type(exc).__name__})")
+
+
+if __name__ == "__main__":
+    main()

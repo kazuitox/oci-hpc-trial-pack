@@ -49,6 +49,7 @@ class AutoscalingFailureNotificationTests(unittest.TestCase):
             "var.create_iam_policy_dynamic_group",
             "var.slurm_job_notifications_enabled",
             "var.autoscaling_failure_notifications_enabled",
+            "var.enable_ai_cluster_maintenance",
         })
         provider = (ROOT / "provider.tf").read_text(encoding="utf-8")
         self.assertRegex(provider, r'alias\s*=\s*"home"\s+region\s*=\s*local\.home_region')

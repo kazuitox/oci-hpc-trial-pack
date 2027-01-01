@@ -1,0 +1,10 @@
+---
+- name: Gather Controller OS facts
+  ansible.builtin.setup:
+    gather_subset: min
+
+- name: Configure the Controller diagnostics collector
+  ansible.builtin.import_tasks: collector.yml
+
+- name: Configure Grok Build on the Controller
+  ansible.builtin.import_tasks: grok.yml

@@ -1,0 +1,4 @@
+[profiles.oci-hpc-health]
+extends = "strict"
+restrict_network = true
+deny = ["/nfs", "/shared", "/data", "/scratch", "/opt/oci-hpc", "/etc/slurm", "/var/spool", "/var/log/slurm", "/run/munge", "/opt/oci-hpc-ai"]

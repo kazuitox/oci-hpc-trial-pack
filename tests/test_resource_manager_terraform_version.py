@@ -67,14 +67,14 @@ class ResourceManagerTerraformVersionTests(unittest.TestCase):
     def test_dynamic_clusters_keep_the_unbounded_local_cli_constraint(self):
         self.assertEqual(required_version(self.dynamic_versions), ">= 1.5.0")
 
-    def test_oci_provider_pin_is_unchanged_in_both_execution_paths(self):
-        for name, source in (("Resource Manager", self.root_versions),
-                             ("Autoscaling", self.dynamic_versions)):
+    def test_oci_provider_is_pinned_for_each_execution_path(self):
+        for name, source, version in (("Resource Manager", self.root_versions, "9.9.0"),
+                                      ("Autoscaling", self.dynamic_versions, "5.37.0")):
             with self.subTest(module=name):
                 match = re.search(r"\boci\s*=\s*\{([^}]+)\}", source)
                 self.assertIsNotNone(match)
                 self.assertRegex(match.group(1), r'source\s*=\s*"oracle/oci"')
-                self.assertRegex(match.group(1), r'version\s*=\s*"5\.37\.0"')
+                self.assertRegex(match.group(1), rf'version\s*=\s*"{re.escape(version)}"')
 
     def test_cli_enforces_the_actual_root_constraint_without_providers(self):
         terraform = os.environ.get("TERRAFORM_BINARY") or shutil.which("terraform")

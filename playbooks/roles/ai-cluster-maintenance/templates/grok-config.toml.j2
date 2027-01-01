@@ -1,0 +1,16 @@
+[models]
+default = "grok-4.7"
+session_summary = "grok-4.7"
+image_description = "grok-4.7"
+web_search = "grok-4.7"
+allowed_models = ["grok-4.7"]
+default_reasoning_effort = "medium"
+
+[model."grok-4.7"]
+model = "xai.grok-4.7"
+base_url = "https://inference.generativeai.{{ ai_maintenance_region }}.oci.oraclecloud.com/openai/v1"
+api_backend = "responses"
+env_key = "OCI_GENAI_API_KEY"
+extra_headers = { "OpenAI-Project" = "{{ ai_maintenance_project }}" }
+supports_backend_search = false
+supports_reasoning_effort = true

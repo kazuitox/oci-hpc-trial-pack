@@ -20,6 +20,12 @@ Resource Manager 用のルート構成は Terraform **1.5.x** を対象にして
 
 この上限制約はルート構成をローカル CLI で実行する場合にも適用されます。一方、Autoscaling 用の `autoscaling/tf_init/versions.tf` は Resource Manager でのバージョン選択には使わず、従来どおり Terraform **1.5.0 以上**を許可します。コントローラ側の Terraform を 1.5 系へ固定する変更ではありません。
 
+## AI によるクラスタメンテナンス
+
+Resource Manager で「AI によるクラスタメンテナンスを有効にする」を選択すると、主 Controller に Grok Build を構成し、Slurm の状態を日本語で点検できます。OCI Generative AI の Grok 4.7 を Chicago（`us-chicago-1`）から利用するため、テナンシの Chicago サブスクリプションが必要です。入出力トークンの料金が別途かかります。[有効化・接続・診断手順](docs/ai-cluster-maintenance.md)
+
+Controller では `/oci-hpc-health` でジョブ待ちや Web 画面の不具合を相談できます。開発環境では `/oci-hpc-maintainer` でソースの調査、修正、回帰テストを依頼できます。[質問例と開発用スキルの登録](docs/ai-cluster-maintenance.md#日本語で相談する)
+
 ## バージョニング
 
 `oci-hpc-trial-pack` は `v1.0.0` から始まる独立したバージョン系列として管理します。最初のリリースは `oci-hpc v2.10.6.23` をベースとしており、既存の `v2.10.x` タグは旧系列の履歴として保持します。
