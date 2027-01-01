@@ -1,0 +1,29 @@
+---
+- name: Configure OCI HPC AI maintenance on the Controller
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Configure the selected AI maintenance host
+      ansible.builtin.import_role:
+        name: ai-cluster-maintenance
+      when: ai_maintenance_enabled | default(false) | bool
+
+    - name: Verify Grok 4.7 inference from the Controller administrator login
+      become_user: "{{ ai_maintenance_operator | default('opc') }}"
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/timeout
+          - --kill-after=5s
+          - 45s
+          - /bin/bash
+          - -lc
+          - 'test "$(command -v grok)" = /usr/local/bin/grok && exec grok --check'
+      register: grok_readiness
+      until: grok_readiness.rc == 0
+      retries: 5
+      delay: 15
+      changed_when: false
+      when: ai_maintenance_enabled | default(false) | bool
+      tags: [never, ai_maintenance_verify]

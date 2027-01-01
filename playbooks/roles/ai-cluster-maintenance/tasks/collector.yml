@@ -1,0 +1,35 @@
+---
+- name: Install the isolated collection runtime
+  ansible.builtin.package:
+    name: bubblewrap
+    state: present
+
+- name: Prepare the controller-side diagnostic collector directory
+  ansible.builtin.file:
+    path: /usr/local/libexec/oci-hpc-health
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the controller-side collection scripts
+  ansible.builtin.copy:
+    src: "health-workspace/.grok/skills/oci-hpc-health/scripts/{{ item }}"
+    dest: "/usr/local/libexec/oci-hpc-health/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - controller_snapshot.py
+    - check_topology.py
+    - check_logs.py
+
+- name: Install the diagnostic export command
+  ansible.builtin.copy:
+    dest: /usr/local/bin/oci-hpc-health-snapshot
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /usr/bin/python3 -I -B /usr/local/libexec/oci-hpc-health/controller_snapshot.py "$@"

@@ -1,0 +1,3 @@
+---
+ai_maintenance_home: /var/lib/oci-hpc-ai
+ai_maintenance_install: /opt/oci-hpc-ai

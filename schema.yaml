@@ -1,7 +1,7 @@
 title: HPC クラスタ
 description: Oracle Cloud HPC クラスタ
 schemaVersion: 1.1.0
-version: '2026090601'
+version: '2026123107'
 informationalText: HPC クラスタの自動デプロイ
 logoUrl: https://cloudmarketplace.oracle.com/marketplace/content?contentId=80357668
 source:
@@ -72,6 +72,9 @@ variableGroups:
   - ${openfoam_version}
   - ${install_paraview}
   - ${paraview_version}
+- title: AI クラスタメンテナンス
+  variables:
+  - ${enable_ai_cluster_maintenance}
 - title: Headnode オプション
   variables:
   - ${controller_boot_volume_size}
@@ -805,6 +808,15 @@ variables:
     title: 公開 SSH キー
     description: 公開 SSH キー
     required: true
+  enable_ai_cluster_maintenance:
+    type: boolean
+    title: AI によるクラスタメンテナンスを有効にする
+    description: >
+      Controller に Grok Build を導入し、OCI Generative AI の Grok 4.7 で Slurm の診断結果を分析します。
+      テナンシで Chicago (us-chicago-1) リージョンをサブスクライブ済みであることを確認してください。
+      Grok の入出力トークン使用量に応じた OCI Generative AI の料金が別途かかります。
+      Apply 時に疎通確認用の短い推論リクエストを送信します。
+    default: false
   create_iam_policy_dynamic_group:
     type: boolean
     title: Autoscaling 用 IAM Policy / Dynamic Group を作成

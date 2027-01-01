@@ -1,0 +1,181 @@
+---
+- name: Check the managed OCI Generative AI settings
+  ansible.builtin.assert:
+    that:
+      - ai_maintenance_region == 'us-chicago-1'
+      - ai_maintenance_project is match('^ocid1[.]generativeaiproject[.]oc1[.]')
+      - ai_maintenance_compartment is match('^ocid1[.]compartment[.]oc1[.]')
+      - ai_maintenance_key_name is match('^hpc-grok-[a-f0-9]{24}$')
+
+- name: Install Grok Build dependencies on Oracle Linux
+  when: ansible_os_family == "RedHat"
+  ansible.builtin.command:
+    argv: [dnf, -y, install, curl, ca-certificates, tar, gzip, unzip, git, acl, python3.11, python3.11-pip]
+  register: grok_packages
+  changed_when: "'Nothing to do' not in grok_packages.stdout"
+
+- name: Install Grok Build dependencies on Ubuntu
+  ansible.builtin.apt:
+    name: [curl, ca-certificates, tar, gzip, unzip, git, acl, python3-venv]
+    state: present
+  when: ansible_os_family == "Debian"
+
+- name: Configure the Controller Python runtime path
+  ansible.builtin.set_fact:
+    ai_maintenance_python: "{{ '/usr/bin/python3.11' if ansible_os_family == 'RedHat' else '/usr/bin/python3' }}"
+
+- name: Create the unprivileged Grok Build group
+  ansible.builtin.group:
+    name: hpcgrok
+    system: true
+
+- name: Create the unprivileged Grok Build user
+  ansible.builtin.user:
+    name: hpcgrok
+    group: hpcgrok
+    home: "{{ ai_maintenance_home }}"
+    shell: /sbin/nologin
+    system: true
+    password_lock: true
+
+- name: Restrict access to the Grok home and workspace
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: hpcgrok
+    group: hpcgrok
+    mode: "0700"
+  loop:
+    - "{{ ai_maintenance_home }}"
+    - "{{ ai_maintenance_home }}/.grok"
+    - "{{ ai_maintenance_home }}/workspace"
+
+- name: Create the managed installation directory
+  ansible.builtin.file:
+    path: "{{ ai_maintenance_install }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Create the root-only API key directory
+  ansible.builtin.file:
+    path: "{{ ai_maintenance_install }}/key-state"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Install the OCI SDK for API key provisioning
+  ansible.builtin.pip:
+    name: oci==2.186.0
+    virtualenv: "{{ ai_maintenance_install }}/venv"
+    virtualenv_command: "{{ ai_maintenance_python }} -m venv"
+
+- name: Check for an existing Grok Build installation
+  ansible.builtin.stat:
+    path: "{{ ai_maintenance_home }}/.local/bin/grok"
+    follow: true
+  register: grok_cli
+
+- name: Install Grok Build from the stable xAI channel
+  when: not (grok_cli.stat.executable | default(false))
+  block:
+    - name: Download the official xAI installer
+      ansible.builtin.get_url:
+        url: https://x.ai/cli/unified/install.sh
+        dest: "{{ ai_maintenance_install }}/grok-install.sh"
+        mode: "0755"
+        timeout: 120
+
+    - name: Run the installer as the unprivileged user
+      become_user: hpcgrok
+      ansible.builtin.command:
+        argv: [bash, "{{ ai_maintenance_install }}/grok-install.sh"]
+      environment:
+        HOME: "{{ ai_maintenance_home }}"
+        GROK_CHANNEL: stable
+
+- name: Install the managed configuration and launcher
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - {src: grok-config.toml.j2, dest: "{{ ai_maintenance_home }}/.grok/config.toml", mode: "0644"}
+    - {src: genai-settings.json.j2, dest: "{{ ai_maintenance_install }}/settings.json", mode: "0640"}
+    - {src: hpc-grok.py.j2, dest: /usr/local/bin/hpc-grok, mode: "0755"}
+
+- name: Expose the managed Grok launcher on the Controller PATH
+  ansible.builtin.file:
+    src: /usr/local/bin/hpc-grok
+    dest: /usr/local/bin/grok
+    state: link
+    owner: root
+    group: root
+
+- name: Install the sandbox network helper
+  ansible.builtin.copy:
+    src: isolated-network.py
+    dest: "{{ ai_maintenance_install }}/isolated-network.py"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Prepare the Grok Build project skill directory
+  ansible.builtin.file:
+    path: "{{ ai_maintenance_home }}/workspace/.grok/skills"
+    state: directory
+    owner: hpcgrok
+    group: hpcgrok
+    mode: "0755"
+
+- name: Install the OCI HPC health skill and its references
+  ansible.builtin.copy:
+    src: health-workspace/.grok/skills/oci-hpc-health
+    dest: "{{ ai_maintenance_home }}/workspace/.grok/skills/"
+    owner: hpcgrok
+    group: hpcgrok
+    mode: preserve
+
+- name: Prepare the native Grok Build user skills directory
+  ansible.builtin.file:
+    path: "{{ ai_maintenance_home }}/.grok/skills"
+    state: directory
+    owner: hpcgrok
+    group: hpcgrok
+    mode: "0700"
+
+- name: Register the health skill in the native Grok Build directory
+  ansible.builtin.file:
+    src: "{{ ai_maintenance_home }}/workspace/.grok/skills/oci-hpc-health"
+    dest: "{{ ai_maintenance_home }}/.grok/skills/oci-hpc-health"
+    state: link
+    owner: hpcgrok
+    group: hpcgrok
+
+- name: Verify the Controller administrator can start Grok and discover the health skill
+  become_user: "{{ ai_maintenance_operator | default('opc') }}"
+  ansible.builtin.command:
+    argv:
+      - /bin/bash
+      - -lc
+      - 'test "$(command -v grok)" = /usr/local/bin/grok && exec grok --inspect'
+  register: grok_inspection
+  changed_when: false
+
+- name: Require the installed OCI HPC health skill
+  ansible.builtin.assert:
+    that: grok_inspection.stdout is search('"name"\s*:\s*"oci-hpc-health"')
+    fail_msg: Grok Build did not discover the installed oci-hpc-health skill.
+
+- name: Prepare the API key and wait for OCI to list its metadata
+  ansible.builtin.command:
+    argv: [/usr/local/bin/hpc-grok, --prepare]
+  register: grok_setup
+  until: grok_setup.rc == 0
+  retries: 20
+  delay: 15
+  changed_when: "'updated' in grok_setup.stdout_lines"

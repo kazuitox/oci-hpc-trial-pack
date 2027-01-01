@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- Controller の診断スキルに症状別の案内と開発者への引き継ぎ手順を追加し、開発用の Grok Build で調査・修正・テストを行う `oci-hpc-maintainer` を同梱しました。
+
+- Resource Manager に AI クラスタメンテナンスのチェックボックスを追加しました。既定は無効です。有効にすると、主 Controller に Grok Build と `oci-hpc-health` を配備し、Chicago の OCI Generative AI Grok 4.7 で診断 JSON を分析できます。[利用手順](docs/ai-cluster-maintenance.md)
+- Generative AI Project と API キーメタデータを扱うため、ルートの OCI Provider を 9.9.0 に更新しました。
+
+### Fixed
+
+- Ansible が Controller に `grok` コマンドと Chicago の Grok 4.7 の `config.toml` を配備し、管理者（Oracle Linux では `opc`）のログイン環境で起動、スキル検出、推論を確認します。
+
+- Controller 上の Grok Build の疎通確認で、利用中のバックグラウンドサービスが受け付けない `shell_environment_policy` を生成しないようにしました。Controller 側の Bubblewrap がファイルとネットワークの隔離を担当します。
+- Linux で Grok Build のバックグラウンドサービスが使う `/bin/sh` と補助コマンドを、隔離環境内で読み取り専用に公開するようにしました。
+
 ## [v1.6.0] - 2026-10-24
 
 ### Added
