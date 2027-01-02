@@ -33,3 +33,47 @@
     content: |
       #!/bin/sh
       exec /usr/bin/python3 -I -B /usr/local/libexec/oci-hpc-health/controller_snapshot.py "$@"
+
+- name: Create the directory for aggregate cluster status
+  tags: [ai_maintenance_live_status_update]
+  ansible.builtin.file:
+    path: /var/lib/oci-hpc-live
+    state: directory
+    owner: root
+    group: hpcgrok
+    mode: "0750"
+
+- name: Install the aggregate status collector
+  tags: [ai_maintenance_live_status_update]
+  ansible.builtin.copy:
+    src: live-status.py
+    dest: /usr/local/libexec/oci-hpc-health/live-status.py
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the aggregate status service and timer
+  tags: [ai_maintenance_live_status_update]
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - oci-hpc-live-status.service
+    - oci-hpc-live-status.timer
+
+- name: Generate the initial aggregate status snapshot
+  tags: [ai_maintenance_live_status_update]
+  ansible.builtin.systemd:
+    name: oci-hpc-live-status.service
+    daemon_reload: true
+    state: started
+
+- name: Enable regular status collection
+  tags: [ai_maintenance_live_status_update]
+  ansible.builtin.systemd:
+    name: oci-hpc-live-status.timer
+    enabled: true
+    state: started
