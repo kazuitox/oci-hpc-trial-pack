@@ -1,6 +1,6 @@
 # OCI HPC Trial Pack
 
-[![Deploy to Oracle Cloud](https://oci-resourcemanager-plugin.plugins.oci.oraclecloud.com/latest/deploy-to-oracle-cloud.svg)](https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/kazuitox/oci-hpc-trial-pack/releases/download/v1.7.1/oci-hpc-trial-pack-v1.7.1.zip)
+[![Deploy to Oracle Cloud](https://oci-resourcemanager-plugin.plugins.oci.oraclecloud.com/latest/deploy-to-oracle-cloud.svg)](https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/kazuitox/oci-hpc-trial-pack/releases/download/v1.7.2/oci-hpc-trial-pack-v1.7.2.zip)
 
 本リポジトリは、Oracle Cloud Infrastructure (OCI) 上に HPC 環境を短時間で構築し、PoC や初期検証をすばやく開始することを目的としています。
 動作確認の中心は Oracle Linux 8 です。Ubuntu での動作確認報告も受けていますが、すべての OS・構成・更新経路の検証完了を示すものではありません。各リリースノートの確認範囲を参照し、利用する構成で個別に検証してください。
@@ -16,7 +16,7 @@ Resource Manager 用のルート構成は Terraform **1.5.x** を対象にして
 - フォルダをアップロードするときは、`versions.tf`、`schema.yaml`、`variables.tf` が直下にあるリポジトリのルートを選択します。`autoscaling/tf_init/` はコントローラ上で実行する別構成なので選択しません。
 - アップロード後、スタック作成画面の Terraform バージョンが **1.5.x** になっていることを確認します。`Invalid Terraform version: .` が表示された場合は、修正済みの `versions.tf` を含むフォルダを再選択し、作業ディレクトリとバージョン欄を確認してください。画面側で値が空のままの場合は、選択状態・アップロード結果を別途確認する必要があります。
 - 手動 ZIP を使う場合も、同じファイルを ZIP のルート（または明示した作業ディレクトリ）に置きます。`.git`、`.terraform`、Terraform state、秘密鍵、実環境ログを含めないでください。未コミットの修正を試す場合、`git archive HEAD` では変更内容や新規ファイルが入りません。
-- 上のデプロイボタンは v1.6.0 を使います。手動アップロードには [v1.6.0 Release](https://github.com/kazuitox/oci-hpc-trial-pack/releases/tag/v1.6.0) に添付した `oci-hpc-trial-pack-v1.6.0.zip` を使用できます。リポジトリ全体をフォルダ選択すると `.git` や Python キャッシュも含まれる場合があるため、コミット済みの構成は `git archive --format=zip --output=/tmp/oci-hpc-trial-pack.zip HEAD` で ZIP にしてください。未公開のローカル修正の試験には、未コミットの変更も含めた構成を用意してください。
+- 上のデプロイボタンと手動アップロードには、同じリリースの ZIP を使用します。手動アップロード用の ZIP は [最新リリース](https://github.com/kazuitox/oci-hpc-trial-pack/releases/latest) から取得できます。リポジトリ全体をフォルダ選択すると `.git` や Python キャッシュも含まれる場合があるため、コミット済みの構成は `git archive --format=zip --output=/tmp/oci-hpc-trial-pack.zip HEAD` で ZIP にしてください。未公開のローカル修正の試験には、未コミットの変更も含めた構成を用意してください。
 
 この上限制約はルート構成をローカル CLI で実行する場合にも適用されます。一方、Autoscaling 用の `autoscaling/tf_init/versions.tf` は Resource Manager でのバージョン選択には使わず、従来どおり Terraform **1.5.0 以上**を許可します。コントローラ側の Terraform を 1.5 系へ固定する変更ではありません。
 
