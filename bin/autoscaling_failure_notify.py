@@ -56,15 +56,20 @@ def instance_principal(path):
     return json.loads(path.read_text()).get("instance_principal", True)
 
 
-def oci_json(config, *args):
+def oci_json(config, *args, allow_empty_list=False):
     command = [oci_executable(), *args, "--region", config["region"],
                "--max-retries", "0", "--connection-timeout", "5", "--read-timeout", "12"]
+    if allow_empty_list:
+        command += ["--output", "json", "--query", "@"]
     if config["instance_principal"]:
         command += ["--auth", "instance_principal"]
     try:
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 universal_newlines=True, encoding="utf-8", errors="replace",
                                 timeout=20, check=True, env=oci_environment())
+        # OCI CLI can exit successfully without printing an empty list.
+        if allow_empty_list and result.stdout == "" and result.stderr == "":
+            return []
         return json.loads(result.stdout)["data"]
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
         detail = getattr(error, "stderr", None) or error
