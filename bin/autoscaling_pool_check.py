@@ -49,7 +49,8 @@ def remaining(folder, config):
     found = []
     for kind in KINDS:
         rows = oci_json(config, 'compute-management', kind, 'list',
-                        '--compartment-id', config['compartment_id'], '--all')
+                        '--compartment-id', config['compartment_id'], '--all',
+                        allow_empty_list=True)
         if not isinstance(rows, list):
             raise ValueError('Cannot verify ' + kind)
         for row in rows:

@@ -1,4 +1,6 @@
-"""Acceptance regressions AS-01 and AS-04. No external services."""
+"""Pool cleanup regressions. No external services."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 import autoscaling_pool_check as check
 import autoscaling_instance_monitor as monitor
+import autoscaling_failure_notify as notify
 
 
 class PoolCleanup(unittest.TestCase):
@@ -34,6 +37,54 @@ class PoolCleanup(unittest.TestCase):
                      'lifecycle-state': 'RUNNING', 'instance-configuration-id': 'config'}
         self.configuration = {'id': 'config', 'display-name': self.folder.name, 'freeform-tags': self.tags}
         self.config = check.settings(self.folder)
+
+    def test_cli_list_responses_and_arguments(self):
+        (self.folder / '.autoscale-delete.json').write_text(json.dumps(
+            {'resources': ['oci_core_instance_configuration:tracked-config']}))
+        empty = subprocess.CompletedProcess('oci', 0, '', '')
+        empty_json = subprocess.CompletedProcess('oci', 0, '{"data":[]}', '')
+        tracked = subprocess.CompletedProcess('oci', 0, '{"data":[{"id":"tracked-config"}]}', '')
+        for name, pool, configuration, expected in (
+            ('silent lists', empty, empty, []),
+            ('silent configuration list', empty_json, empty, []),
+            ('JSON empty lists', empty_json, empty_json, []),
+            ('tracked configuration', empty_json, tracked, ['tracked-config']),
+        ):
+            with self.subTest(name=name), mock.patch.object(notify.subprocess, 'run',
+                                                            side_effect=[pool, configuration]) as cli:
+                self.assertEqual(check.remaining(self.folder, self.config), expected)
+                self.assertEqual(cli.call_count, 2)
+                for kind, invocation in zip(('instance-pool', 'instance-configuration'), cli.call_args_list):
+                    args, kwargs = invocation
+                    command = args[0]
+                    self.assertEqual(command[1:7], ['compute-management', kind, 'list',
+                                                    '--compartment-id', 'c', '--all'])
+                    output = command.index('--output')
+                    self.assertEqual(command[output:output + 4], ['--output', 'json', '--query', '@'])
+                    self.assertTrue(kwargs['check'])
+
+    def test_cli_list_errors_defer_verification(self):
+        empty_json = subprocess.CompletedProcess('oci', 0, '{"data":[]}', '')
+        for name, failure in (
+            ('stderr only', subprocess.CompletedProcess('oci', 0, '', 'warning')),
+            ('invalid JSON', subprocess.CompletedProcess('oci', 0, 'invalid', '')),
+            ('missing data', subprocess.CompletedProcess('oci', 0, '{}', '')),
+            ('null data', subprocess.CompletedProcess('oci', 0, '{"data":null}', '')),
+            ('nonzero exit', subprocess.CalledProcessError(1, 'oci', output='', stderr='')),
+            ('timeout', subprocess.TimeoutExpired('oci', 20, output='', stderr='')),
+        ):
+            for kind, responses in (
+                ('instance-pool', [failure]),
+                ('instance-configuration', [empty_json, failure]),
+            ):
+                with self.subTest(name=name, kind=kind), \
+                        mock.patch.object(notify.subprocess, 'run', side_effect=responses) as cli, \
+                        mock.patch.object(check, 'DEFAULT_CONFIG', self.root / 'disabled'), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(check.main(self.folder, 'verify'), 1)
+                    self.assertEqual(cli.call_count, len(responses))
+                    self.assertEqual((self.folder / '.cleanup-failure').read_text(),
+                                     'OCI verification failed: Cannot verify ' + kind + '\n')
 
     def test_untracked_pool_configuration_and_denied_lookup(self):
         for rows in (([self.pool], []), ([], [self.configuration]), (None,), ([], None),

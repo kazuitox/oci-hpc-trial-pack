@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -19,6 +21,18 @@ SPEC.loader.exec_module(notify)
 
 
 class AutoscalingFailureNotificationTests(unittest.TestCase):
+    def test_silent_get_keeps_default_error_handling(self):
+        config = {"region": "test-region", "instance_principal": True}
+        response = subprocess.CompletedProcess("oci", 0, "", "")
+        with mock.patch.object(notify.subprocess, "run", return_value=response) as cli, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertIsNone(notify.oci_json(config, "compute-management", "instance-pool", "get"))
+        args, _ = cli.call_args
+        self.assertNotIn("--output", args[0])
+        self.assertNotIn("--query", args[0])
+        self.assertEqual(len(config["_lookup_errors"]), 1)
+        self.assertIn("OCI lookup failed:", stderr.getvalue())
+
     def test_oci_time_offsets_and_fractional_seconds(self):
         for value in ('2026-01-01T00:00:00Z', '2025-12-31T16:00:00-08:00',
                       '2026-01-01T09:00:00+0900', '2026-01-01T05:30:00+05:30'):
