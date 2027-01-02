@@ -1157,6 +1157,7 @@ if autoscaling == "true":
         print("Autoscaling is already running")
         sys.exit(0)
     try:
+        print('', time.strftime('%Y-%m-%d %H:%M:%S'), sep='\n', flush=True)
         path = os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[0])))
         clusters_path = os.path.join(path, 'clusters')
         config = getQueueConf(queues_conf_file)
@@ -1166,7 +1167,6 @@ if autoscaling == "true":
         cluster_to_build, cluster_to_destroy, nodes_to_destroy, cluster_building, cluster_destroying, used_index, current_nodes, building_nodes = getstatus_slurm()
         cluster_to_destroy = [item for item in cluster_to_destroy if item[0] not in held] + replacements
         cluster_to_build = [req for req in cluster_to_build if req[3] not in reserved]
-        print(time.strftime("%Y-%m-%d %H:%M:%S"))
         from autoscaling_guard import scheduler_creation_requests
         cluster_to_build = scheduler_creation_requests(cluster_to_build)
         if cluster_to_build:
