@@ -391,13 +391,13 @@ if autoscaling == "true":
         print("Autoscaling is already running")
         sys.exit(0)
     try:
+        print('', time.strftime('%Y-%m-%d %H:%M:%S'), sep='\n', flush=True)
         path = os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[0])))
         clusters_path = os.path.join(path,'clusters')
         config = getQueueConf(queues_conf_file)
 
         cluster_to_build,cluster_to_destroy,nodes_to_destroy,cluster_building,cluster_destroying,used_index,current_nodes,building_nodes=getstatus_slurm()
 
-        print (time.strftime("%Y-%m-%d %H:%M:%S"))
         sys.path.insert(0, script_path)
         from autoscaling_guard import scheduler_creation_requests
         cluster_to_build = scheduler_creation_requests(cluster_to_build)
