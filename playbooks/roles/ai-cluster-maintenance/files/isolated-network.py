@@ -1,5 +1,7 @@
 """Relay OCI TLS across the sandbox boundary without exposing Controller networking."""
+from contextlib import ExitStack
 import os
+import runpy
 import select
 import socket
 import socketserver
@@ -71,7 +73,9 @@ def verify_isolation():
     host_netns = os.environ.pop("HPC_AI_HOST_NETNS", "")
     if not host_netns or os.readlink("/proc/self/ns/net") == host_netns:
         sys.exit("Refusing to start Grok Build without a separate network namespace.")
-    if os.getuid() == 0 or not os.statvfs(".").f_flag & os.ST_RDONLY:
+    if os.getuid() == 0 or any(
+        not os.statvfs(path).f_flag & os.ST_RDONLY for path in (".", "live-status")
+    ):
         sys.exit("Refusing to start Grok Build without a non-root, read-only workspace.")
     if any(os.path.lexists(path) for path in (
         "/home", "/root", "/opt/oci-hpc", "/opt/oci-hpc-ai", "/etc/slurm",
@@ -85,8 +89,13 @@ def run_cli(arguments):
     subprocess.run([
         "/bin/sh", "-c", 'for program in env cat sleep rm; do command -p -v "$program" >/dev/null || exit 1; done',
     ], check=True)
-    with socketserver.ThreadingTCPServer(("127.0.0.1", PROXY_PORT), ConnectProxy) as proxy:
+    with ExitStack() as resources:
+        proxy = resources.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1", PROXY_PORT), ConnectProxy))
         proxy.daemon_threads = True
+        if os.environ.pop("HPC_AI_OCI_COST", "") == "1":
+            cost = resources.enter_context(runpy.run_path("/runtime/oci-cost.py")["start"]())
+            threading.Thread(target=cost.serve_forever, daemon=True).start()
+            resources.callback(cost.shutdown)
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
         try:
             return subprocess.call(arguments)

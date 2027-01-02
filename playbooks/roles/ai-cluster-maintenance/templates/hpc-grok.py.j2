@@ -101,6 +101,31 @@ def managed_key(settings, prepare):
     return key.key, True
 
 
+class ReadStatus(socketserver.BaseRequestHandler):
+    """The only request is a connection. No arguments or commands cross this socket."""
+
+    def handle(self):
+        try:
+            output = subprocess.run(
+                ["/usr/bin/python3", "-I", "-B", "/usr/local/libexec/oci-hpc-health/live-status.py", "--stdout"],
+                check=True, timeout=36, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+            ).stdout
+            self.request.sendall(output)
+        except (OSError, subprocess.SubprocessError):
+            return
+
+
+def hpc_cli_args():
+    # Unified 2.0.31 rejects --agent in the background service.
+    return ["--sandbox", "off", "--tools", "read_file,run_terminal_cmd,grep,list_dir,ask_user_question",
+            "--disallowed-tools", "search_tool,use_tool"]
+
+
+def interactive_session(cli_args):
+    return cli_args == hpc_cli_args()
+
+
 def run_isolated_cli(key, cli_args, capture=False):
     from importlib.util import module_from_spec, spec_from_file_location
 
@@ -126,11 +151,23 @@ def run_isolated_cli(key, cli_args, capture=False):
     # lifecycle. Expose those executables individually inside the namespace.
     for executable in (PYTHON, *DAEMON_EXECUTABLES):
         command.extend(["--ro-bind", str(Path(executable).resolve(strict=True)), executable])
+    command.extend(["--ro-bind", "/usr/bin/bash", "/bin/bash", "--symlink", "/bin/bash", "/usr/bin/bash"])
+    command.extend(["--symlink", PYTHON, "/runtime/status-python"])
     for entry in (".local", ".grok", "workspace"):
         source = str(HOME / entry)
         mode = "--bind" if entry == ".grok" else "--ro-bind"
         command.extend([mode, source, source])
+    command.extend(["--ro-bind", "/var/lib/oci-hpc-live", str(HOME / "workspace" / "live-status")])
     command.extend(["--ro-bind", str(helper), "/runtime/isolated-network.py"])
+    cost_enabled = interactive_session(cli_args)
+    if cost_enabled:
+        # Only the dedicated protobuf dependencies are visible in the sandbox.
+        libraries = list((INSTALL / "cost-venv" / "lib").glob("python*/site-packages"))
+        if len(libraries) != 1:
+            raise RuntimeError("OCI cost decoder is missing")
+        command.extend(["--ro-bind", str(libraries[0]), "/runtime/oci-cost-deps"])
+        for filename in ("oci-cost.py", "oci-cost-rates.json"):
+            command.extend(["--ro-bind", str(INSTALL / filename), "/runtime/" + filename])
     trust_bundle = next(
         Path(path).resolve() for path in (
             "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
@@ -142,6 +179,7 @@ def run_isolated_cli(key, cli_args, capture=False):
     env = {
         "HOME": str(HOME),
         "USER": "hpcgrok",
+        "SHELL": "/bin/bash",
         "PATH": f"{cli.parent}:/usr/bin",
         "LANG": "C.UTF-8",
         "TERM": os.environ.get("TERM", "xterm"),
@@ -155,6 +193,22 @@ def run_isolated_cli(key, cli_args, capture=False):
         "https_proxy": proxy,
         "OCI_GENAI_API_KEY": key,
     }
+    if cost_enabled:
+        env.update({
+            "HPC_AI_OCI_COST": "1",
+            "GROK_EXTERNAL_OTEL": "1",
+            "OTEL_LOGS_EXPORTER": "otlp",
+            "OTEL_METRICS_EXPORTER": "none",
+            "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:18081",
+            "OTEL_BLRP_SCHEDULE_DELAY": "1000",
+            "OTEL_LOG_USER_PROMPTS": "0",
+            "OTEL_LOG_ASSISTANT_RESPONSES": "0",
+            "OTEL_LOG_TOOL_DETAILS": "0",
+            "OTEL_LOG_TOOL_CONTENT": "0",
+            "NO_PROXY": "127.0.0.1,localhost",
+            "no_proxy": "127.0.0.1,localhost",
+        })
     with tempfile.TemporaryDirectory(prefix="oci-hpc-ai-") as directory:
         directory = Path(directory)
         socket_path = directory / "inference.sock"
@@ -167,14 +221,23 @@ def run_isolated_cli(key, cli_args, capture=False):
             command.extend(["--ro-bind", str(identity), destination])
         os.chown(directory, 0, account.pw_gid)
         directory.chmod(0o750)
-        with socketserver.ThreadingUnixStreamServer(str(socket_path), network.InferenceTunnel) as tunnel:
+        status_path = directory / "status.sock"
+        with socketserver.ThreadingUnixStreamServer(str(socket_path), network.InferenceTunnel) as tunnel, \
+                socketserver.UnixStreamServer(str(status_path), ReadStatus) as status_server:
+            os.chown(status_path, 0, account.pw_gid)
+            status_path.chmod(0o660)
+            threading.Thread(target=status_server.serve_forever, daemon=True).start()
             tunnel.daemon_threads = True
             os.chown(socket_path, 0, account.pw_gid)
             socket_path.chmod(0o660)
             threading.Thread(target=tunnel.serve_forever, daemon=True).start()
             try:
                 command.extend(["--ro-bind", str(directory), "/run/oci-hpc-ai", "--"])
-                command.extend([PYTHON, "-I", "-B", "/runtime/isolated-network.py", str(cli), *cli_args])
+                if cli_args == ["--status"]:
+                    arguments = ["/bin/bash", "-c", "/runtime/status-python -I -B .grok/skills/oci-hpc-health/scripts/current_status.py"]
+                else:
+                    arguments = [str(cli), *cli_args]
+                command.extend([PYTHON, "-I", "-B", "/runtime/isolated-network.py", *arguments])
                 return subprocess.run(
                     command, env=env, user=account.pw_uid, group=account.pw_gid,
                     extra_groups=[], stdout=subprocess.PIPE if capture else None,
@@ -182,6 +245,7 @@ def run_isolated_cli(key, cli_args, capture=False):
                 )
             finally:
                 tunnel.shutdown()
+                status_server.shutdown()
 
 
 def main():
@@ -190,13 +254,20 @@ def main():
             os.execv("/usr/bin/sudo", ["sudo", "-n", "--", "/usr/local/bin/hpc-grok", *sys.argv[1:]])
         sys.exit("Start with: grok or sudo /usr/local/bin/hpc-grok")
     action = sys.argv[1:]
-    if action not in ([], ["--prepare"], ["--version"], ["--inspect"], ["--check"]):
-        sys.exit("Usage: hpc-grok [--version|--inspect|--check]")
+    if action == ["--cost"]:
+        account = pwd.getpwnam("hpcgrok")
+        sys.exit(subprocess.run(
+            [PYTHON, "-I", "-B", str(INSTALL / "oci-cost.py"), str(HOME / ".grok")],
+            user=account.pw_uid, group=account.pw_gid, extra_groups=[],
+            env={"LANG": "C.UTF-8"}, cwd="/",
+        ).returncode)
+    if action not in ([], ["--hpc"], ["--prepare"], ["--version"], ["--inspect"], ["--status"], ["--check"]):
+        sys.exit("Usage: hpc-grok [--hpc|--version|--inspect|--status|--cost|--check]")
     os.umask(0o077)
     key = ""
     changed = False
     try:
-        if action not in (["--version"], ["--inspect"]):
+        if action not in (["--version"], ["--inspect"], ["--status"]):
             with (INSTALL / "key-state" / "oci-api-key.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 key, changed = managed_key(json.loads(SETTINGS.read_text()), action == ["--prepare"])
@@ -204,8 +275,8 @@ def main():
         if action == ["--prepare"]:
             print("updated" if changed else "ready")
             return
-        if action == ["--version"]:
-            sys.exit(run_isolated_cli(key, ["--version"]).returncode)
+        if action in (["--version"], ["--status"]):
+            sys.exit(run_isolated_cli(key, action).returncode)
 
         # File and network restrictions are applied by the verified outer bwrap.
         cli_args = ["--sandbox", "off"]
@@ -220,7 +291,8 @@ def main():
                 sys.exit("Grok 4.7 inference readiness check failed.")
             print("Grok 4.7 inference is ready.")
             return
-        sys.exit(run_isolated_cli(key, cli_args).returncode)
+        # Both interactive entry points use the same fixed HPC tool list.
+        sys.exit(run_isolated_cli(key, hpc_cli_args()).returncode)
     except oci.exceptions.ServiceError as exc:
         sys.exit(f"OCI Generative AI key operation failed (HTTP {exc.status}, {exc.code})")
     except (KeyError, OSError, RuntimeError, ValueError, oci.exceptions.RequestException) as exc:

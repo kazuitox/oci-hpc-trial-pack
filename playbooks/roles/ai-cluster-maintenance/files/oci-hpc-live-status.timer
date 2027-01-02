@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the OCI HPC status snapshot
+
+[Timer]
+OnBootSec=5s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

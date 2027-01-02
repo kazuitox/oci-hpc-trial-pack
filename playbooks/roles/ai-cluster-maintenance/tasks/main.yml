@@ -1,7 +1,13 @@
 ---
 - name: Gather Controller OS facts
+  tags: [ai_maintenance_live_status_update, ai_maintenance_cost_update, ai_maintenance_agent_update, ai_maintenance_agent_trial, ai_maintenance_hpc_default]
   ansible.builtin.setup:
     gather_subset: min
+
+- name: Create the unprivileged Grok Build group
+  ansible.builtin.group:
+    name: hpcgrok
+    system: true
 
 - name: Configure the Controller diagnostics collector
   ansible.builtin.import_tasks: collector.yml

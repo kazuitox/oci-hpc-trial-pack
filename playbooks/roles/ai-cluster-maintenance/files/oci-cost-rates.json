@@ -1,0 +1,6 @@
+{
+  "price_date": "2026-12-10",
+  "long_context_input_tokens": 200000,
+  "short": {"input": 310, "cached": 77.5, "output": 930},
+  "long": {"input": 620, "cached": 155, "output": 1860}
+}

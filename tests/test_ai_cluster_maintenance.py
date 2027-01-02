@@ -76,9 +76,45 @@ class StackWiringTests(unittest.TestCase):
         self.assertIn("[profiles.oci-hpc-health]", (workspace / "sandbox.toml").read_text())
 
 
+    def test_interactive_hpc_agent_and_targeted_update(self):
+        config = tomllib.loads(render("grok-config.toml.j2"))
+        self.assertTrue(config["disable_web_search"])
+        self.assertFalse(config["subagents"]["enabled"])
+        self.assertFalse(any(config["features"].values()))
+        disabled = set(config["skills"]["disabled"])
+        self.assertEqual(len(disabled), 19)
+        self.assertFalse(disabled.intersection({"oci-hpc-health", "oci-cost"}))
+        self.assertEqual(config["agent"], {"name": "oci-hpc"})
+        source = (ROLE / "files/oci-hpc.md").read_text()
+        agent = yaml.safe_load(source.split("---", 2)[1])
+        self.assertEqual(agent["tools"], [
+            "read_file", "run_terminal_cmd", "grep", "list_dir", "ask_user_question",
+        ])
+        self.assertEqual(agent["disallowedTools"], ["search_tool", "use_tool"])
+        for skill in ("oci-hpc-health", "oci-cost"):
+            self.assertIn(".grok/skills/" + skill + "/SKILL.md", source)
+        tasks = yaml.safe_load((ROLE / "tasks/grok.yml").read_text())
+        directory, copy, patch_config = [task for task in tasks if "ai_maintenance_agent_update" in task.get("tags", [])]
+        self.assertEqual(directory["ansible.builtin.file"]["path"], "{{ ai_maintenance_home }}/workspace/.grok/agents")
+        self.assertEqual(copy["ansible.builtin.copy"]["dest"], directory["ansible.builtin.file"]["path"] + "/oci-hpc.md")
+        self.assertEqual(copy["ansible.builtin.copy"]["src"], "oci-hpc.md")
+        self.assertIn("ai_maintenance_agent_trial", patch_config["tags"])
+        self.assertIn("never", patch_config["tags"])
+        block = patch_config["ansible.builtin.blockinfile"]
+        self.assertTrue(block["backup"])
+        rendered = Environment().from_string(block["block"]).render(SETTINGS)
+        self.assertIn(rendered, render("grok-config.toml.j2"))
+        self.assertEqual(tomllib.loads(rendered)["agent"], config["agent"])
+
     def test_grok_background_service_receives_only_supported_settings(self):
         # The deployed build discovers skills but rejects this table at session start.
         profile = tomllib.loads(render("grok-config.toml.j2"))
+        self.assertEqual(profile["ui"]["theme"], "grokday")
+        self.assertEqual(profile["models"]["default_reasoning_effort"], "medium")
+        self.assertEqual(profile["model"]["grok-4.7"]["reasoning_efforts"], [
+            {"value": "medium", "default": True},
+            {"value": "low"},
+        ])
         self.assertNotIn("shell_environment_policy", profile)
         self.assertEqual(profile["model"]["grok-4.7"]["env_key"], "OCI_GENAI_API_KEY")
 
@@ -184,11 +220,10 @@ class DeploymentReadinessTests(unittest.TestCase):
         self.assertEqual(inspect["become_user"], "{{ ai_maintenance_operator | default('opc') }}")
         self.assertEqual(inspect["ansible.builtin.command"]["argv"][:2], ["/bin/bash", "-lc"])
         self.assertIn("exec grok --inspect", inspect["ansible.builtin.command"]["argv"][-1])
-        config = next(task for task in tasks if task.get("name") == "Install the managed configuration and launcher")
-        self.assertIn(
-            {"src": "grok-config.toml.j2", "dest": "{{ ai_maintenance_home }}/.grok/config.toml", "mode": "0644"},
-            config["loop"],
-        )
+        config = next(task for task in tasks if task.get("name") == "Install the managed Grok Build configuration")
+        self.assertEqual(config["ansible.builtin.template"]["src"], "grok-config.toml.j2")
+        self.assertEqual(config["ansible.builtin.template"]["dest"], "{{ ai_maintenance_home }}/.grok/config.toml")
+        self.assertIn("ai_maintenance_live_status_update", config["tags"])
         skill = ROLE / "files/health-workspace/.grok/skills/oci-hpc-health/SKILL.md"
         header = yaml.safe_load(skill.read_text().split("---", 2)[1])
         self.assertIs(header["user-invocable"], True)
@@ -238,6 +273,49 @@ class KeyManagementTests(unittest.TestCase):
         self.client.renew_api_key.return_value = response
         self.list_keys = Mock()
         self.launcher["list_matching_keys"] = self.list_keys
+
+    def test_default_and_hpc_alias_use_only_fixed_profile_and_retain_cost(self):
+        self.sdk.exceptions = SimpleNamespace(ServiceError=Exception, RequestException=Exception)
+        args = ["--sandbox", "off", "--tools", "read_file,run_terminal_cmd,grep,list_dir,ask_user_question",
+                "--disallowed-tools", "search_tool,use_tool"]
+        self.assertTrue(self.launcher["interactive_session"](args))
+        self.assertFalse(self.launcher["interactive_session"](["--sandbox", "off"]))
+        self.assertFalse(self.launcher["interactive_session"](["--sandbox", "off", "inspect", "--json"]))
+        run = Mock(return_value=SimpleNamespace(returncode=0))
+        for action in ([], ["--hpc"]):
+            run.reset_mock()
+            with self.subTest(action=action), patch.object(sys, "argv", ["hpc-grok", *action]), \
+                    patch("os.geteuid", return_value=0), patch("os.umask"), \
+                    patch.dict(self.launcher, run_isolated_cli=run, managed_key=Mock(return_value=("test", False))):
+                self.launcher["SETTINGS"].write_text(json.dumps(self.settings))
+                with self.assertRaises(SystemExit) as result:
+                    self.launcher["main"]()
+                self.assertEqual(result.exception.code, 0)
+                run.assert_called_once_with("test", args)
+                sys.argv.append("/tmp/other.md")
+                with self.assertRaises(SystemExit):
+                    self.launcher["main"]()
+                run.assert_called_once()
+
+    def test_default_update_only_renders_launcher(self):
+        tasks = yaml.safe_load((ROLE / "tasks/grok.yml").read_text())
+        runtime, launcher = [t for t in tasks if "ai_maintenance_hpc_default" in t.get("tags", [])]
+        self.assertIn("ai_maintenance_python", runtime["ansible.builtin.set_fact"])
+        self.assertEqual(launcher["ansible.builtin.template"]["dest"], "/usr/local/bin/hpc-grok")
+        self.assertTrue(launcher["ansible.builtin.template"]["backup"])
+
+    def test_cost_does_not_prepare_credentials_or_launch_grok(self):
+        with patch.object(sys, "argv", ["hpc-grok", "--cost"]), \
+                patch("os.geteuid", return_value=0), \
+                patch.object(self.launcher["pwd"], "getpwnam", return_value=SimpleNamespace(pw_uid=123, pw_gid=456)), \
+                patch("subprocess.run", return_value=SimpleNamespace(returncode=0)) as run:
+            with self.assertRaises(SystemExit) as result:
+                self.launcher["main"]()
+        self.assertEqual(result.exception.code, 0)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs["user"], 123)
+        self.assertEqual(run.call_args.args[0][-2], str(self.home / "oci-cost.py"))
+        self.sdk.generative_ai.GenerativeAiClient.assert_not_called()
 
     def test_grok_on_path_uses_the_existing_sudo_launcher(self):
         with patch.object(sys, "argv", ["/usr/local/bin/grok", "--inspect"]), \
