@@ -108,7 +108,7 @@ locals { launch = """ + tags.strip() + " }\n")
 
     def test_release_and_controller_manifest(self):
         deploy = (ROOT / 'autoscaling-guard.tf').read_text()
-        self.assertEqual((ROOT / 'conf/VERSION').read_text().strip(), 'v1.7.2')
+        self.assertEqual((ROOT / 'conf/VERSION').read_text().strip(), 'v1.7.3')
         self.assertIn('conf/SOURCE_REVISION export-subst', (ROOT / '.gitattributes').read_text())
         self.assertIn('var.slurm_ha ? 2 : 1', deploy)
         files = re.findall(r'"([^"]+)"', deploy.split('autoscaling_files = [')[1].split(']')[0])
